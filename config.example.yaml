@@ -1,0 +1,52 @@
+auth:
+  username: your_jaccount_username
+  password: ""
+  max_login_rounds: 5
+  max_captcha_retries_per_round: 8
+
+target:
+  venue_name: 学生中心
+  field_type: 健身房
+  date_strategy: next_week_same_weekday
+  target_date: null
+  fallback_any_slot: true
+  date_offset_days: 0
+  slot_priority:
+    - 19:00-20:00
+    - 20:00-21:00
+
+strategy:
+  trigger_time: "11:59:58"
+  prewarm_minutes: 5
+  keepalive_interval_sec: 30
+  max_attempts: 120
+  interval_ms: 700
+  jitter_ms: 200
+
+runtime:
+  headless: true
+  timezone: Asia/Shanghai
+  slow_mo_ms: 0
+  artifacts_dir: artifacts
+  artifacts_cleanup_enabled: true
+  artifacts_retention_days: 7
+  artifacts_max_runs: 120
+  base_url: https://sports.sjtu.edu.cn/pc/#/
+  navigation_timeout_ms: 20000
+  action_timeout_ms: 8000
+
+notify:
+  enable_console: true
+  send_on_success: true
+  send_on_terminal_failure: true
+  webhook_url: null
+  email:
+    enabled: false
+    smtp_host: mail.sjtu.edu.cn
+    smtp_port: 465
+    smtp_user: ""
+    smtp_password: ""
+    from_addr: ""
+    to_addrs:
+      - your_email@example.com
+    use_tls: true
