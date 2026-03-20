@@ -1,32 +1,8 @@
-auth:
-  username: your_jaccount_username
-  password: ""
-  max_login_rounds: 5
-  max_captcha_retries_per_round: 8
-
-target:
-  venue_name: 学生中心
-  field_type: 健身房
-  date_strategy: next_week_same_weekday
-  target_date: null
-  fallback_any_slot: true
-  date_offset_days: 0
-  slot_priority:
-    - 19:00-20:00
-    - 20:00-21:00
-
-strategy:
-  trigger_time: "11:59:58"
-  prewarm_minutes: 5
-  keepalive_interval_sec: 30
-  max_attempts: 120
-  interval_ms: 700
-  jitter_ms: 200
-
 runtime:
   headless: true
   timezone: Asia/Shanghai
   slow_mo_ms: 0
+  parallel_users: 2
   artifacts_dir: artifacts
   artifacts_cleanup_enabled: true
   artifacts_retention_days: 7
@@ -42,11 +18,71 @@ notify:
   webhook_url: null
   email:
     enabled: false
-    smtp_host: mail.sjtu.edu.cn
+    smtp_host: smtp.example.com
     smtp_port: 465
-    smtp_user: ""
-    smtp_password: ""
-    from_addr: ""
-    to_addrs:
-      - your_email@example.com
+    smtp_user: sender@example.com
+    smtp_password: smtp_auth_code
+    from_addr: sender@example.com
+    to_addrs: []
     use_tls: true
+
+users:
+  - id: user_a
+    enabled: true
+    auth:
+      username: your_jaccount_username_a
+      password: ""
+      password_keyring_service: sjtu-gym-bot
+      password_keyring_username: your_jaccount_username_a
+      max_login_rounds: 5
+      max_captcha_retries_per_round: 8
+    target:
+      venue_name: 学生中心
+      field_type: 健身房
+      date_strategy: next_week_same_weekday
+      target_date: null
+      fallback_any_slot: false
+      date_offset_days: 0
+      slot_priority:
+        - 19:00-20:00
+        - 20:00-21:00
+    strategy:
+      trigger_time: "11:59:58"
+      prewarm_minutes: 5
+      keepalive_interval_sec: 30
+      max_attempts: 120
+      interval_ms: 700
+      jitter_ms: 200
+    notify:
+      to_addrs:
+        - receiver_a@example.com
+
+  - id: user_b
+    enabled: false
+    auth:
+      username: your_jaccount_username_b
+      password: ""
+      password_keyring_service: sjtu-gym-bot
+      password_keyring_username: your_jaccount_username_b
+      max_login_rounds: 5
+      max_captcha_retries_per_round: 8
+    target:
+      venue_name: 南洋北苑健身房
+      field_type: 健身房
+      date_strategy: next_week_same_weekday
+      target_date: null
+      fallback_any_slot: false
+      date_offset_days: 0
+      slot_priority:
+        - 20:00-21:00
+        - 21:00-22:00
+    strategy:
+      trigger_time: "11:59:58"
+      prewarm_minutes: 5
+      keepalive_interval_sec: 30
+      max_attempts: 120
+      interval_ms: 700
+      jitter_ms: 200
+    notify:
+      to_addrs:
+        - receiver_b@example.com

@@ -70,6 +70,7 @@ class RuntimeConfig(BaseModel):
     headless: bool = True
     timezone: str = "Asia/Shanghai"
     slow_mo_ms: int = Field(default=0, ge=0, le=5000)
+    parallel_users: int = Field(default=2, ge=1, le=20)
     artifacts_dir: str = "artifacts"
     artifacts_cleanup_enabled: bool = True
     artifacts_retention_days: int = Field(default=7, ge=1, le=365)
@@ -103,12 +104,50 @@ class NotifyConfig(BaseModel):
     email: EmailNotifyConfig = Field(default_factory=EmailNotifyConfig)
 
 
+class UserNotifyConfig(BaseModel):
+    to_addrs: list[str] = Field(default_factory=list)
+
+    @field_validator("to_addrs")
+    @classmethod
+    def validate_to_addrs(cls, value: list[str]) -> list[str]:
+        return [item.strip() for item in value if item and item.strip()]
+
+
+class UserConfig(BaseModel):
+    id: str
+    enabled: bool = True
+    auth: AuthConfig
+    target: TargetConfig = Field(default_factory=TargetConfig)
+    strategy: StrategyConfig = Field(default_factory=StrategyConfig)
+    notify: UserNotifyConfig = Field(default_factory=UserNotifyConfig)
+
+    @field_validator("id")
+    @classmethod
+    def validate_id(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("user.id cannot be empty")
+        return text
+
+
 class AppConfig(BaseModel):
     auth: AuthConfig
     target: TargetConfig = Field(default_factory=TargetConfig)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    users: list[UserConfig] = Field(default_factory=list)
+
+    @field_validator("users")
+    @classmethod
+    def validate_users(cls, value: list[UserConfig]) -> list[UserConfig]:
+        seen: set[str] = set()
+        for user in value:
+            user_id = user.id
+            if user_id in seen:
+                raise ValueError(f"duplicate user.id: {user_id}")
+            seen.add(user_id)
+        return value
 
 
 def load_config(path: str | Path) -> AppConfig:
@@ -118,4 +157,58 @@ def load_config(path: str | Path) -> AppConfig:
 
     with config_path.open("r", encoding="utf-8") as f:
         data: Any = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError("config root must be object")
+
+    users_raw = data.get("users")
+    if isinstance(users_raw, list) and users_raw:
+        first_user = users_raw[0] if isinstance(users_raw[0], dict) else None
+        if isinstance(first_user, dict):
+            if "auth" not in data and isinstance(first_user.get("auth"), dict):
+                data["auth"] = first_user["auth"]
+            if "target" not in data and isinstance(first_user.get("target"), dict):
+                data["target"] = first_user["target"]
+            if "strategy" not in data and isinstance(first_user.get("strategy"), dict):
+                data["strategy"] = first_user["strategy"]
+
+            # Legacy fallback: if global notify.email.to_addrs is absent, use first user's recipients.
+            notify_obj = data.get("notify")
+            if not isinstance(notify_obj, dict):
+                notify_obj = {}
+                data["notify"] = notify_obj
+            email_obj = notify_obj.get("email")
+            if not isinstance(email_obj, dict):
+                email_obj = {}
+                notify_obj["email"] = email_obj
+            if "to_addrs" not in email_obj:
+                user_notify = first_user.get("notify")
+                if isinstance(user_notify, dict) and isinstance(user_notify.get("to_addrs"), list):
+                    email_obj["to_addrs"] = user_notify["to_addrs"]
+
     return AppConfig.model_validate(data)
+
+
+def build_runtime_config_for_user(config: AppConfig, user: UserConfig) -> AppConfig:
+    cfg = config.model_copy(deep=True)
+    cfg.auth = user.auth.model_copy(deep=True)
+    cfg.target = user.target.model_copy(deep=True)
+    cfg.strategy = user.strategy.model_copy(deep=True)
+    cfg.notify.email.to_addrs = user.notify.to_addrs.copy()
+    cfg.users = []
+    return cfg
+
+
+def effective_users(config: AppConfig) -> list[UserConfig]:
+    if config.users:
+        return config.users
+
+    return [
+        UserConfig(
+            id="default",
+            enabled=True,
+            auth=config.auth.model_copy(deep=True),
+            target=config.target.model_copy(deep=True),
+            strategy=config.strategy.model_copy(deep=True),
+            notify=UserNotifyConfig(to_addrs=config.notify.email.to_addrs.copy()),
+        )
+    ]

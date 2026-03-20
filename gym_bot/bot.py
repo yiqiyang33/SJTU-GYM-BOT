@@ -134,9 +134,10 @@ class RunResult:
 
 
 class GymBookingBot:
-    def __init__(self, config: AppConfig, mode: str) -> None:
+    def __init__(self, config: AppConfig, mode: str, user_id: str | None = None) -> None:
         self.config = config
         self.mode = mode
+        self.user_id = user_id
         self.run_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
         self.artifacts = ArtifactWriter(
             config.runtime.artifacts_dir,
@@ -155,7 +156,7 @@ class GymBookingBot:
         self._target_date: date | None = None
 
     def execute(self) -> RunResult:
-        self.notifier.info("bot started", {"mode": self.mode, "run_id": self.run_id})
+        self.notifier.info("bot started", {"mode": self.mode, "run_id": self.run_id, "user_id": self.user_id})
         result: RunResult
         try:
             with sync_playwright() as playwright:
@@ -747,9 +748,32 @@ class GymBookingBot:
         return state
 
     def _booking_loop(self, page: Page) -> RunResult:
+        slot_status: dict[str, str] = {slot: "pending" for slot in self.config.target.slot_priority}
+        order_refs: dict[str, str | None] = {}
+        success_order: list[str] = []
+
+        if self.config.target.fallback_any_slot:
+            self.notifier.info(
+                "fallback_any_slot ignored in multi-slot retry mode",
+                {"fallback_any_slot": True},
+            )
+
         for attempt in range(1, self.config.strategy.max_attempts + 1):
-            self.notifier.info("booking attempt", {"attempt": attempt})
-            for slot in self.config.target.slot_priority:
+            pending_slots = [slot for slot, status in slot_status.items() if status == "pending"]
+            if not pending_slots:
+                break
+
+            self.notifier.info(
+                "booking attempt",
+                {
+                    "attempt": attempt,
+                    "pending_slots": pending_slots,
+                    "successful_slots": success_order,
+                },
+            )
+            for slot in pending_slots:
+                if not self._is_target_booking_page(page):
+                    self._open_target_venue(page)
                 clicked, slot_click_detail = self._click_slot_if_available(page, slot)
                 if not clicked:
                     continue
@@ -763,33 +787,45 @@ class GymBookingBot:
                     source="priority",
                 )
                 if result is not None:
-                    return result
+                    slot_status[slot] = "success"
+                    order_refs[slot] = result.order_ref
+                    success_order.append(slot)
 
-            if self.config.target.fallback_any_slot:
-                excluded = set(self.config.target.slot_priority)
-                any_clicked, any_slot, any_click_detail = self._click_any_available_slot(page, excluded)
-                if any_clicked and any_slot is not None:
-                    self.notifier.info(
-                        "fallback any-slot clicked",
-                        {"slot": any_slot, "attempt": attempt, "slot_click": any_click_detail},
-                    )
-                    result = self._attempt_booking_after_slot_click(
-                        page=page,
-                        attempt=attempt,
-                        slot=any_slot,
-                        slot_click_detail=any_click_detail,
-                        source="fallback_any_slot",
-                    )
-                    if result is not None:
-                        return result
+            pending_after_attempt = [slot for slot, status in slot_status.items() if status == "pending"]
+            if not pending_after_attempt:
+                break
 
-            self._snapshot(page, f"attempt_{attempt}_no_success")
-            if attempt < self.config.strategy.max_attempts:
+            self._snapshot(page, f"attempt_{attempt}_pending_{len(pending_after_attempt)}")
+            if attempt < self.config.strategy.max_attempts and pending_after_attempt:
                 self._refresh_for_next_attempt(page)
                 interval = self._sleep_interval_seconds()
                 time.sleep(interval)
 
-        return RunResult(mode=self.mode, success=False, message="booking attempts exhausted")
+        failed_slots: list[str] = []
+        for slot, status in list(slot_status.items()):
+            if status == "pending":
+                slot_status[slot] = "failed_exhausted"
+                failed_slots.append(slot)
+
+        successful_slots = [slot for slot in self.config.target.slot_priority if slot_status.get(slot) == "success"]
+        success = len(successful_slots) > 0
+        order_ref = next((order_refs.get(slot) for slot in successful_slots if order_refs.get(slot)), None)
+
+        if successful_slots and not failed_slots:
+            message = "all selected slots booked successfully"
+        elif successful_slots:
+            message = "partial success: some selected slots booked"
+        else:
+            message = "booking attempts exhausted"
+
+        details = {
+            "target_date": self._target_date_iso(),
+            "slot_status": slot_status,
+            "successful_slots": successful_slots,
+            "failed_slots": failed_slots,
+            "order_refs": order_refs,
+        }
+        return RunResult(mode=self.mode, success=success, message=message, order_ref=order_ref, details=details)
 
     def _slot_present_and_clickable(self, page: Page, slot: str) -> tuple[bool, bool]:
         grid_state = self._grid_slot_state(page, slot, click=False)
@@ -1368,37 +1404,51 @@ class GymBookingBot:
         if not should_send:
             return
 
+        successful_slots = result.details.get("successful_slots", [])
+        failed_slots = result.details.get("failed_slots", [])
+        if not isinstance(successful_slots, list):
+            successful_slots = []
+        if not isinstance(failed_slots, list):
+            failed_slots = []
         slot = str(result.details.get("slot", ""))
+        slot_display = ", ".join(str(item) for item in successful_slots) if successful_slots else slot
         target_date = self._target_date_iso() if self._target_date else "unknown"
         payload = {
             "mode": self.mode,
             "run_id": self.run_id,
+            "user_id": self.user_id,
             "success": result.success,
             "message": result.message,
             "order_ref": result.order_ref,
             "venue_name": self.config.target.venue_name,
             "target_date": target_date,
-            "slot": slot,
+            "slot": slot_display,
+            "successful_slots": successful_slots,
+            "failed_slots": failed_slots,
             "artifacts_dir": str(self.artifacts.run_dir),
         }
 
         if result.success:
             self.notifier.success("terminal success", payload)
-            subject = f"[GymBot][SUCCESS] {self.config.target.venue_name} {target_date} {slot or ''}".strip()
+            subject = f"[GymBot][SUCCESS] {self.user_id or self.config.auth.username} {self.config.target.venue_name} {target_date}"
         else:
             self.notifier.error("terminal failure", payload)
-            subject = f"[GymBot][FAILED] {self.config.target.venue_name} {target_date}"
+            subject = f"[GymBot][FAILED] {self.user_id or self.config.auth.username} {self.config.target.venue_name} {target_date}"
 
         body = "\n".join(
             [
                 f"mode: {self.mode}",
                 f"run_id: {self.run_id}",
+                f"user_id: {self.user_id}",
+                f"username: {self.config.auth.username}",
                 f"success: {result.success}",
                 f"message: {result.message}",
                 f"order_ref: {result.order_ref}",
                 f"venue: {self.config.target.venue_name}",
                 f"target_date: {target_date}",
-                f"slot: {slot}",
+                f"successful_slots: {', '.join(str(item) for item in successful_slots)}",
+                f"failed_slots: {', '.join(str(item) for item in failed_slots)}",
+                f"slot: {slot_display}",
                 f"artifacts_dir: {self.artifacts.run_dir}",
             ]
         )
