@@ -41,7 +41,7 @@ users:
       field_type: 健身房
       date_strategy: next_week_same_weekday
       target_date: null
-      fallback_any_slot: false
+      fallback_any_slot: true
       date_offset_days: 0
       slot_priority:
         - 19:00-20:00
@@ -71,7 +71,7 @@ users:
       field_type: 健身房
       date_strategy: next_week_same_weekday
       target_date: null
-      fallback_any_slot: false
+      fallback_any_slot: true
       date_offset_days: 0
       slot_priority:
         - 20:00-21:00

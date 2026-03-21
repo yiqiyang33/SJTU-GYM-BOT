@@ -452,7 +452,7 @@ def _index_html() -> str:
 <body>
   <div class=\"wrap\">
     <h1>Gym 多账号配置控制台</h1>
-    <div class=\"muted\">支持多账号、多 slot 持续重试、账号级收件人。保存后会直接覆盖 config.yaml。</div>
+    <div class=\"muted\">支持多账号、按优先级抢位 + 任意时段兜底、账号级收件人。保存后会直接覆盖 config.yaml。</div>
 
     <div class=\"layout\" style=\"margin-top:12px;\">
       <div class=\"card\">
@@ -517,9 +517,16 @@ def _index_html() -> str:
         </div>
 
         <div class=\"row\">
-          <label>时段（点击顺序即优先级；已成功时段会自动停止重试）</label>
+          <label>时段（点击顺序即优先级）</label>
           <div id=\"slotGrid\" class=\"slot-grid\"></div>
           <div id=\"slotOrder\" class=\"muted\" style=\"margin-top:6px;\"></div>
+        </div>
+
+        <div class=\"row\">
+          <label class=\"checkline\">
+            <input id=\"fallbackAnySlot\" type=\"checkbox\" />
+            优先时段都失败后，兜底抢当天任意可用时段（最早优先）
+          </label>
         </div>
 
         <div class=\"row three-col\">
@@ -637,6 +644,7 @@ def _index_html() -> str:
     const userListEl = document.getElementById("userList");
     const statusEl = document.getElementById("status");
     const venueSelect = document.getElementById("venueSelect");
+    const fallbackAnySlotEl = document.getElementById("fallbackAnySlot");
 
     function setStatus(msg, type="") {
       statusEl.className = "status" + (type ? " " + type : "");
@@ -726,6 +734,7 @@ def _index_html() -> str:
       document.getElementById("dateStrategy").value = user.target.date_strategy || "next_week_same_weekday";
       document.getElementById("targetDate").value = user.target.target_date || "";
       document.getElementById("dateOffset").value = user.target.date_offset_days ?? 0;
+      fallbackAnySlotEl.checked = user.target.fallback_any_slot !== false;
       document.getElementById("triggerTime").value = user.strategy.trigger_time || "";
       document.getElementById("prewarmMinutes").value = user.strategy.prewarm_minutes ?? 5;
       document.getElementById("keepaliveSec").value = user.strategy.keepalive_interval_sec ?? 30;
@@ -765,7 +774,7 @@ def _index_html() -> str:
       user.target.date_strategy = document.getElementById("dateStrategy").value;
       user.target.target_date = document.getElementById("targetDate").value.trim() || null;
       user.target.date_offset_days = Number(document.getElementById("dateOffset").value || 0);
-      user.target.fallback_any_slot = false;
+      user.target.fallback_any_slot = !!fallbackAnySlotEl.checked;
 
       user.strategy.trigger_time = document.getElementById("triggerTime").value.trim();
       user.strategy.prewarm_minutes = Number(document.getElementById("prewarmMinutes").value || 5);
@@ -812,7 +821,7 @@ def _index_html() -> str:
           field_type: "健身房",
           date_strategy: "next_week_same_weekday",
           target_date: null,
-          fallback_any_slot: false,
+          fallback_any_slot: true,
           date_offset_days: 0,
           slot_priority: [],
         },

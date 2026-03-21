@@ -154,6 +154,7 @@ class GymBookingBot:
         self.ocr = ddddocr.DdddOcr(show_ad=False)
         self._network_events: list[dict[str, Any]] = []
         self._target_date: date | None = None
+        self._recent_ui_hints: list[str] = []
 
     def execute(self) -> RunResult:
         self.notifier.info("bot started", {"mode": self.mode, "run_id": self.run_id, "user_id": self.user_id})
@@ -748,32 +749,25 @@ class GymBookingBot:
         return state
 
     def _booking_loop(self, page: Page) -> RunResult:
-        slot_status: dict[str, str] = {slot: "pending" for slot in self.config.target.slot_priority}
-        order_refs: dict[str, str | None] = {}
-        success_order: list[str] = []
-
-        if self.config.target.fallback_any_slot:
-            self.notifier.info(
-                "fallback_any_slot ignored in multi-slot retry mode",
-                {"fallback_any_slot": True},
-            )
-
         for attempt in range(1, self.config.strategy.max_attempts + 1):
-            pending_slots = [slot for slot, status in slot_status.items() if status == "pending"]
-            if not pending_slots:
-                break
-
             self.notifier.info(
                 "booking attempt",
                 {
                     "attempt": attempt,
-                    "pending_slots": pending_slots,
-                    "successful_slots": success_order,
+                    "slot_priority": self.config.target.slot_priority,
+                    "fallback_any_slot": self.config.target.fallback_any_slot,
                 },
             )
-            for slot in pending_slots:
-                if not self._is_target_booking_page(page):
-                    self._open_target_venue(page)
+            if not self._is_target_booking_page(page):
+                if not self._open_target_venue(page):
+                    self.notifier.error("failed to reopen target page before booking", {"attempt": attempt})
+                    self._snapshot(page, f"attempt_{attempt}_target_page_unavailable")
+                    if attempt < self.config.strategy.max_attempts:
+                        interval = self._sleep_interval_seconds()
+                        time.sleep(interval)
+                    continue
+
+            for slot in self.config.target.slot_priority:
                 clicked, slot_click_detail = self._click_slot_if_available(page, slot)
                 if not clicked:
                     continue
@@ -787,45 +781,52 @@ class GymBookingBot:
                     source="priority",
                 )
                 if result is not None:
-                    slot_status[slot] = "success"
-                    order_refs[slot] = result.order_ref
-                    success_order.append(slot)
+                    return result
 
-            pending_after_attempt = [slot for slot, status in slot_status.items() if status == "pending"]
-            if not pending_after_attempt:
-                break
+            if self.config.target.fallback_any_slot:
+                clicked, fallback_slot, fallback_detail = self._click_any_available_slot(
+                    page=page,
+                    excluded_slots=set(self.config.target.slot_priority),
+                )
+                if clicked and fallback_slot:
+                    self.notifier.info(
+                        "fallback slot clicked",
+                        {"slot": fallback_slot, "attempt": attempt, "slot_click": fallback_detail},
+                    )
+                    result = self._attempt_booking_after_slot_click(
+                        page=page,
+                        attempt=attempt,
+                        slot=fallback_slot,
+                        slot_click_detail=fallback_detail,
+                        source="fallback_any_slot",
+                    )
+                    if result is not None:
+                        return result
+                else:
+                    self.notifier.info(
+                        "fallback slot not available",
+                        {"attempt": attempt, "detail": fallback_detail},
+                    )
 
-            self._snapshot(page, f"attempt_{attempt}_pending_{len(pending_after_attempt)}")
-            if attempt < self.config.strategy.max_attempts and pending_after_attempt:
+            self._snapshot(page, f"attempt_{attempt}_no_success")
+            if attempt < self.config.strategy.max_attempts:
                 self._refresh_for_next_attempt(page)
                 interval = self._sleep_interval_seconds()
                 time.sleep(interval)
 
-        failed_slots: list[str] = []
-        for slot, status in list(slot_status.items()):
-            if status == "pending":
-                slot_status[slot] = "failed_exhausted"
-                failed_slots.append(slot)
-
-        successful_slots = [slot for slot in self.config.target.slot_priority if slot_status.get(slot) == "success"]
-        success = len(successful_slots) > 0
-        order_ref = next((order_refs.get(slot) for slot in successful_slots if order_refs.get(slot)), None)
-
-        if successful_slots and not failed_slots:
-            message = "all selected slots booked successfully"
-        elif successful_slots:
-            message = "partial success: some selected slots booked"
-        else:
-            message = "booking attempts exhausted"
-
-        details = {
-            "target_date": self._target_date_iso(),
-            "slot_status": slot_status,
-            "successful_slots": successful_slots,
-            "failed_slots": failed_slots,
-            "order_refs": order_refs,
-        }
-        return RunResult(mode=self.mode, success=success, message=message, order_ref=order_ref, details=details)
+        return RunResult(
+            mode=self.mode,
+            success=False,
+            message="booking attempts exhausted",
+            details={
+                "target_date": self._target_date_iso(),
+                "slot_priority": self.config.target.slot_priority,
+                "fallback_any_slot": self.config.target.fallback_any_slot,
+                "successful_slots": [],
+                "failed_slots": list(self.config.target.slot_priority),
+                "ui_hints_recent": self._recent_ui_hints[-10:],
+            },
+        )
 
     def _slot_present_and_clickable(self, page: Page, slot: str) -> tuple[bool, bool]:
         grid_state = self._grid_slot_state(page, slot, click=False)
@@ -868,6 +869,8 @@ class GymBookingBot:
 
         event_cursor = len(self._network_events)
         submit_detail = self._submit_order(page, event_cursor)
+        ui_hints_after_submit = self._collect_ui_hints(page)
+        self._remember_ui_hints(ui_hints_after_submit)
         if not submit_detail.get("submitted"):
             failure_reason = {
                 "slot": slot,
@@ -876,12 +879,16 @@ class GymBookingBot:
                 "reason": "submit_not_triggered",
                 "slot_click": slot_click_detail,
                 "submit_detail": submit_detail,
+                "ui_hints": ui_hints_after_submit,
             }
             self.notifier.info("booking step failed", failure_reason)
             self.artifacts.write_json(f"attempt_{attempt}_{slot}_{source}_submit_failed", failure_reason)
             return None
 
         verify = self._verify_new_order(page, slot, baseline_order_ids, event_cursor)
+        verify_hints = self._collect_ui_hints(page)
+        self._remember_ui_hints(verify_hints)
+        verify["ui_hints"] = verify_hints
         self.notifier.info("booking verification", {"slot": slot, "attempt": attempt, "source": source, **verify})
 
         if verify.get("success"):
@@ -903,6 +910,8 @@ class GymBookingBot:
                 order_ref=order_ref,
                 details={
                     "slot": slot,
+                    "successful_slots": [slot],
+                    "failed_slots": [],
                     "source": source,
                     "target_date": self._target_date_iso(),
                     "evidence": verify.get("evidence"),
@@ -917,11 +926,59 @@ class GymBookingBot:
             "reason": "order_not_confirmed",
             "slot_click": slot_click_detail,
             "submit_detail": submit_detail,
+            "ui_hints_after_submit": ui_hints_after_submit,
             "verification": verify,
         }
         self.notifier.info("booking not confirmed", failure_reason)
         self.artifacts.write_json(f"attempt_{attempt}_{slot}_{source}_not_confirmed", failure_reason)
         return None
+
+    def _collect_ui_hints(self, page: Page) -> list[str]:
+        script = """
+        () => {
+          const selectors = [
+            '.el-message__content',
+            '.el-notification__content',
+            '.el-alert__content',
+            '.el-dialog__body',
+          ];
+          const keywords = ['失败', '错误', '上限', '限制', '冲突', '不可', '不能', '已预约', '重复', '黑名单', '超时', '支付'];
+          const out = [];
+          const seen = new Set();
+          const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+
+          for (const selector of selectors) {
+            const nodes = Array.from(document.querySelectorAll(selector));
+            for (const node of nodes) {
+              const text = normalize(node.textContent || '');
+              if (!text || text.length > 140) continue;
+              const style = window.getComputedStyle(node);
+              if (style.display === 'none' || style.visibility === 'hidden') continue;
+              if (!keywords.some((k) => text.includes(k))) continue;
+              if (seen.has(text)) continue;
+              seen.add(text);
+              out.push(text);
+            }
+          }
+          return out.slice(0, 10);
+        }
+        """
+        try:
+            value = page.evaluate(script)
+            if not isinstance(value, list):
+                return []
+            return [str(item).strip() for item in value if str(item).strip()]
+        except Exception:
+            return []
+
+    def _remember_ui_hints(self, hints: list[str]) -> None:
+        for item in hints:
+            text = str(item).strip()
+            if not text or text in self._recent_ui_hints:
+                continue
+            self._recent_ui_hints.append(text)
+        if len(self._recent_ui_hints) > 30:
+            self._recent_ui_hints = self._recent_ui_hints[-30:]
 
     def _click_any_available_slot(
         self,
@@ -938,6 +995,8 @@ class GymBookingBot:
             if slot in excluded_slots:
                 continue
             candidate_slots.append(slot)
+
+        candidate_slots = sorted(candidate_slots, key=self._slot_order_key)
 
         for slot in candidate_slots:
             clicked, detail = self._click_slot_if_available(page, slot)
@@ -1312,6 +1371,13 @@ class GymBookingBot:
             self._target_date = self._resolve_target_date()
         return self._target_date.isoformat()
 
+    def _slot_order_key(self, slot: str) -> tuple[int, int]:
+        start_time = self._slot_start_time(slot)
+        if start_time is None:
+            return (99, 99)
+        hour, minute = start_time.split(":")
+        return int(hour), int(minute)
+
     def _slot_start_time(self, slot: str) -> str | None:
         normalized = slot.replace(" ", "").replace("~", "-").replace("至", "-").replace("—", "-").replace("–", "-")
         match = re.match(r"^(\d{1,2}:\d{2})-\d{1,2}:\d{2}$", normalized)
@@ -1406,13 +1472,19 @@ class GymBookingBot:
 
         successful_slots = result.details.get("successful_slots", [])
         failed_slots = result.details.get("failed_slots", [])
+        ui_hints_recent = result.details.get("ui_hints_recent", self._recent_ui_hints[-10:])
         if not isinstance(successful_slots, list):
             successful_slots = []
         if not isinstance(failed_slots, list):
             failed_slots = []
+        if not isinstance(ui_hints_recent, list):
+            ui_hints_recent = []
         slot = str(result.details.get("slot", ""))
         slot_display = ", ".join(str(item) for item in successful_slots) if successful_slots else slot
         target_date = self._target_date_iso() if self._target_date else "unknown"
+        slot_priority = result.details.get("slot_priority", self.config.target.slot_priority)
+        if not isinstance(slot_priority, list):
+            slot_priority = self.config.target.slot_priority
         payload = {
             "mode": self.mode,
             "run_id": self.run_id,
@@ -1425,6 +1497,7 @@ class GymBookingBot:
             "slot": slot_display,
             "successful_slots": successful_slots,
             "failed_slots": failed_slots,
+            "ui_hints_recent": ui_hints_recent,
             "artifacts_dir": str(self.artifacts.run_dir),
         }
 
@@ -1435,23 +1508,49 @@ class GymBookingBot:
             self.notifier.error("terminal failure", payload)
             subject = f"[GymBot][FAILED] {self.user_id or self.config.auth.username} {self.config.target.venue_name} {target_date}"
 
-        body = "\n".join(
+        status_text = "SUCCESS" if result.success else "FAILED"
+        body_lines = [
+            "Gym Bot Terminal Report",
+            "",
+            f"Status: {status_text}",
+            f"Message: {result.message}",
+            "",
+            "Run Context",
+            f"- mode: {self.mode}",
+            f"- run_id: {self.run_id}",
+            f"- user_id: {self.user_id}",
+            f"- username: {self.config.auth.username}",
+            "",
+            "Booking Target",
+            f"- venue: {self.config.target.venue_name}",
+            f"- field_type: {self.config.target.field_type}",
+            f"- target_date: {target_date}",
+            f"- slot_priority: {', '.join(str(item) for item in slot_priority)}",
+            f"- fallback_any_slot: {self.config.target.fallback_any_slot}",
+            "",
+            "Strategy",
+            f"- trigger_time: {self.config.strategy.trigger_time}",
+            f"- max_attempts: {self.config.strategy.max_attempts}",
+            f"- interval_ms: {self.config.strategy.interval_ms}",
+            f"- jitter_ms: {self.config.strategy.jitter_ms}",
+            "",
+            "Result",
+            f"- success: {result.success}",
+            f"- order_ref: {result.order_ref}",
+            f"- selected_slot: {slot_display}",
+            f"- successful_slots: {', '.join(str(item) for item in successful_slots) if successful_slots else '(none)'}",
+            f"- failed_slots: {', '.join(str(item) for item in failed_slots) if failed_slots else '(none)'}",
+        ]
+        if ui_hints_recent:
+            body_lines.append("- ui_hints_recent: " + " | ".join(str(item) for item in ui_hints_recent))
+        body_lines.extend(
             [
-                f"mode: {self.mode}",
-                f"run_id: {self.run_id}",
-                f"user_id: {self.user_id}",
-                f"username: {self.config.auth.username}",
-                f"success: {result.success}",
-                f"message: {result.message}",
-                f"order_ref: {result.order_ref}",
-                f"venue: {self.config.target.venue_name}",
-                f"target_date: {target_date}",
-                f"successful_slots: {', '.join(str(item) for item in successful_slots)}",
-                f"failed_slots: {', '.join(str(item) for item in failed_slots)}",
-                f"slot: {slot_display}",
-                f"artifacts_dir: {self.artifacts.run_dir}",
+                "",
+                "Artifacts",
+                f"- artifacts_dir: {self.artifacts.run_dir}",
             ]
         )
+        body = "\n".join(body_lines)
         self.notifier.send_email(subject, body)
 
     def _sleep_interval_seconds(self) -> float:

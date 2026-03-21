@@ -27,13 +27,12 @@ Key fields:
 - Recommended: keep config in `users[]` only (no duplicate top-level `auth/target/strategy`)
 - Backward compatible: if `users[]` is missing, top-level `auth/target/strategy` is treated as one implicit user (`id=default`)
 
-Multi-slot retry behavior:
+Booking behavior:
 
-- Selected slots are retried independently.
-- If one slot succeeds, that slot is no longer retried.
-- Other selected slots keep retrying until success or `max_attempts` exhausted.
-- Account-level result is `success=true` if at least one slot succeeds.
-- `fallback_any_slot` is ignored in this mode.
+- In each attempt, slots are tried in `slot_priority` order.
+- Once any slot is truly booked, this account stops immediately for the day.
+- If all preferred slots fail and `fallback_any_slot=true`, bot tries any available slot (earliest first).
+- If `fallback_any_slot=false`, bot only retries configured priority slots until `max_attempts`.
 
 ## 3) Run
 
