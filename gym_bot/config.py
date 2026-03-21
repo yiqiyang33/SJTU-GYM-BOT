@@ -66,11 +66,33 @@ class StrategyConfig(BaseModel):
     jitter_ms: int = Field(default=200, ge=0, le=30000)
 
 
+class RuntimeSchedulerConfig(BaseModel):
+    enabled: bool = True
+    daily_time: str = "11:55"
+
+    @field_validator("daily_time")
+    @classmethod
+    def validate_daily_time(cls, value: str) -> str:
+        text = value.strip()
+        parts = text.split(":")
+        if len(parts) != 2:
+            raise ValueError("runtime.scheduler.daily_time must be HH:MM")
+        try:
+            hour = int(parts[0])
+            minute = int(parts[1])
+        except ValueError as exc:
+            raise ValueError("runtime.scheduler.daily_time must be HH:MM") from exc
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError("runtime.scheduler.daily_time out of range")
+        return f"{hour:02d}:{minute:02d}"
+
+
 class RuntimeConfig(BaseModel):
     headless: bool = True
     timezone: str = "Asia/Shanghai"
     slow_mo_ms: int = Field(default=0, ge=0, le=5000)
     parallel_users: int = Field(default=2, ge=1, le=20)
+    scheduler: RuntimeSchedulerConfig = Field(default_factory=RuntimeSchedulerConfig)
     artifacts_dir: str = "artifacts"
     artifacts_cleanup_enabled: bool = True
     artifacts_retention_days: int = Field(default=7, ge=1, le=365)

@@ -7,7 +7,8 @@ from typing import Any
 
 import yaml
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from playwright.sync_api import sync_playwright
 
@@ -15,6 +16,7 @@ from gym_bot.bot import GymBookingBot
 from gym_bot.config import (
     AppConfig,
     AuthConfig,
+    RuntimeSchedulerConfig,
     StrategyConfig,
     TargetConfig,
     UserConfig,
@@ -23,6 +25,12 @@ from gym_bot.config import (
     load_config,
 )
 from gym_bot.credentials import CredentialError, resolve_credentials
+from gym_bot.scheduler_service import (
+    SchedulerServiceError,
+    apply_scheduler,
+    get_scheduler_status,
+    remove_scheduler,
+)
 
 
 SLOT_TEMPLATES = [f"{hour:02d}:00-{hour + 1:02d}:00" for hour in range(7, 22)]
@@ -31,6 +39,7 @@ SLOT_PATTERN = re.compile(r"^\d{2}:\d{2}-\d{2}:\d{2}$")
 
 class RuntimeUpdate(BaseModel):
     parallel_users: int = Field(default=2, ge=1, le=20)
+    scheduler: RuntimeSchedulerConfig = Field(default_factory=RuntimeSchedulerConfig)
 
 
 class EmailUpdate(BaseModel):
@@ -79,23 +88,35 @@ class ConfigUpdateRequest(BaseModel):
     def validate_users(cls, value: list[UserUpdate]) -> list[UserUpdate]:
         if not value:
             raise ValueError("users cannot be empty")
+
         seen: set[str] = set()
         for user in value:
             if user.id in seen:
                 raise ValueError(f"duplicate user.id: {user.id}")
             seen.add(user.id)
-            if user.enabled and not user.target.slot_priority:
+
+            slots = user.target.slot_priority or []
+            if user.enabled and not slots:
                 raise ValueError(f"enabled user {user.id} must have at least one slot")
+            for slot in slots:
+                if not SLOT_PATTERN.fullmatch(slot):
+                    raise ValueError(f"invalid slot format for user {user.id}: {slot}")
         return value
 
 
 def create_app(config_path: str | Path) -> FastAPI:
     cfg_path = Path(config_path).expanduser().resolve()
-    app = FastAPI(title="Gym Config UI", version="2.0.0")
+    webui_dir = Path(__file__).resolve().parent / "webui"
+    app = FastAPI(title="Gym Config UI", version="3.0.0")
 
-    @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        return _index_html()
+    app.mount("/webui", StaticFiles(directory=str(webui_dir)), name="webui")
+
+    @app.get("/")
+    def index() -> FileResponse:
+        index_path = webui_dir / "index.html"
+        if not index_path.exists():
+            raise HTTPException(status_code=500, detail="web ui assets missing: index.html")
+        return FileResponse(index_path)
 
     @app.get("/api/config")
     def get_config() -> dict[str, Any]:
@@ -105,6 +126,7 @@ def create_app(config_path: str | Path) -> FastAPI:
             "slot_templates": SLOT_TEMPLATES,
             "runtime": {
                 "parallel_users": cfg.runtime.parallel_users,
+                "scheduler": cfg.runtime.scheduler.model_dump(),
             },
             "email": {
                 "enabled": cfg.notify.email.enabled,
@@ -117,6 +139,20 @@ def create_app(config_path: str | Path) -> FastAPI:
             },
             "users": [_user_to_dict(user) for user in users],
         }
+
+    @app.get("/api/scheduler/status")
+    def scheduler_status() -> dict[str, Any]:
+        try:
+            cfg = load_config(cfg_path)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"config error: {exc}") from exc
+
+        status = get_scheduler_status(
+            config_path=cfg_path,
+            enabled=cfg.runtime.scheduler.enabled,
+            daily_time=cfg.runtime.scheduler.daily_time,
+        )
+        return status.to_dict()
 
     @app.get("/api/venues")
     def get_venues(user_id: str | None = Query(default=None)) -> dict[str, Any]:
@@ -189,6 +225,7 @@ def create_app(config_path: str | Path) -> FastAPI:
         if not isinstance(runtime, dict):
             raise HTTPException(status_code=400, detail="invalid runtime config shape")
         runtime["parallel_users"] = payload.runtime.parallel_users
+        runtime["scheduler"] = payload.runtime.scheduler.model_dump()
 
         notify = raw.setdefault("notify", {})
         if not isinstance(notify, dict):
@@ -197,12 +234,39 @@ def create_app(config_path: str | Path) -> FastAPI:
         if not isinstance(email, dict):
             raise HTTPException(status_code=400, detail="invalid notify.email config shape")
         email.update(payload.email.model_dump())
+
+        # legacy top-level keys are dropped in UI-managed mode
         raw.pop("auth", None)
         raw.pop("target", None)
         raw.pop("strategy", None)
 
         _atomic_save_yaml(cfg_path, raw)
         return {"success": True}
+
+    @app.post("/api/scheduler/apply")
+    def apply_scheduler_task() -> dict[str, Any]:
+        try:
+            cfg = load_config(cfg_path)
+            status = apply_scheduler(
+                config_path=cfg_path,
+                enabled=cfg.runtime.scheduler.enabled,
+                daily_time=cfg.runtime.scheduler.daily_time,
+            )
+        except (FileNotFoundError, ValueError, SchedulerServiceError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return status.to_dict()
+
+    @app.post("/api/scheduler/remove")
+    def remove_scheduler_task() -> dict[str, Any]:
+        try:
+            cfg = load_config(cfg_path)
+            status = remove_scheduler(
+                config_path=cfg_path,
+                daily_time=cfg.runtime.scheduler.daily_time,
+            )
+        except (FileNotFoundError, ValueError, SchedulerServiceError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return status.to_dict()
 
     return app
 
@@ -391,559 +455,3 @@ def _fetch_venues_via_dom(page: Any) -> list[str]:
     """
     names = page.evaluate(script) or []
     return [str(item).strip() for item in names if str(item).strip()]
-
-
-def _index_html() -> str:
-    return """<!doctype html>
-<html lang=\"zh-CN\">
-<head>
-  <meta charset=\"UTF-8\" />
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />
-  <title>Gym Config UI</title>
-  <style>
-    :root {
-      --bg: #f3f6f8;
-      --card: #ffffff;
-      --primary: #0e6ba8;
-      --text: #1a1d21;
-      --muted: #66717a;
-      --ok: #147d35;
-      --err: #b42318;
-      --border: #d5dde3;
-    }
-    body { margin: 0; font-family: \"PingFang SC\", \"Noto Sans CJK SC\", sans-serif; background: linear-gradient(180deg, #f8fbfd 0%, #eef3f6 100%); color: var(--text); }
-    .wrap { max-width: 1200px; margin: 20px auto; padding: 0 16px; }
-    .layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; box-shadow: 0 8px 20px rgba(14,107,168,0.08); }
-    h1 { margin: 0 0 10px; font-size: 24px; }
-    h2 { margin: 0 0 10px; font-size: 18px; }
-    .muted { color: var(--muted); font-size: 13px; }
-    .row { margin-top: 12px; }
-    label { display: block; margin-bottom: 6px; font-weight: 600; font-size: 13px; }
-    input[type=text], input[type=password], input[type=number], select, textarea {
-      width: 100%; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 13px; box-sizing: border-box;
-    }
-    textarea { min-height: 68px; resize: vertical; }
-    .btns { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-    button { border: 0; border-radius: 10px; padding: 9px 12px; cursor: pointer; font-weight: 600; font-size: 13px; }
-    .primary { background: var(--primary); color: #fff; }
-    .ghost { background: #e7eef4; color: #10344b; }
-    .danger { background: #fce8e8; color: #8d1d1d; }
-    .slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-top: 8px; }
-    .slot { background: #e8f1f7; color: #0d2f45; border: 1px solid #c7dae8; border-radius: 10px; padding: 7px 8px; font-size: 12px; }
-    .slot.active { background: #0e6ba8; color: #fff; border-color: #0e6ba8; }
-    .status { margin-top: 10px; font-size: 13px; white-space: pre-wrap; }
-    .status.ok { color: var(--ok); }
-    .status.err { color: var(--err); }
-    .user-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
-    .user-item { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; }
-    .user-item.active { border-color: var(--primary); background: #edf6fc; }
-    .pill { font-size: 11px; padding: 2px 6px; border-radius: 999px; background: #e6eef5; color: #24435a; }
-    .pill.off { background: #f4e7e7; color: #7d2d2d; }
-    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .three-col { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
-    .checkline { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-    @media (max-width: 960px) {
-      .layout { grid-template-columns: 1fr; }
-      .two-col, .three-col { grid-template-columns: 1fr; }
-    }
-  </style>
-</head>
-<body>
-  <div class=\"wrap\">
-    <h1>Gym 多账号配置控制台</h1>
-    <div class=\"muted\">支持多账号、按优先级抢位 + 任意时段兜底、账号级收件人。保存后会直接覆盖 config.yaml。</div>
-
-    <div class=\"layout\" style=\"margin-top:12px;\">
-      <div class=\"card\">
-        <h2>账号列表</h2>
-        <div class=\"btns\">
-          <button id=\"addUserBtn\" class=\"ghost\" type=\"button\">新增账号</button>
-          <button id=\"removeUserBtn\" class=\"danger\" type=\"button\">删除当前</button>
-        </div>
-        <div id=\"userList\" class=\"user-list\"></div>
-      </div>
-
-      <div class=\"card\">
-        <h2>账号配置</h2>
-        <div class=\"row two-col\">
-          <div>
-            <label>账号 ID</label>
-            <input id=\"userId\" type=\"text\" />
-          </div>
-          <div>
-            <label class=\"checkline\">
-              <input id=\"userEnabled\" type=\"checkbox\" />
-              启用该账号
-            </label>
-          </div>
-        </div>
-
-        <div class=\"row two-col\">
-          <div>
-            <label>jAccount 用户名</label>
-            <input id=\"username\" type=\"text\" />
-          </div>
-          <div>
-            <label>密码（可留空走 keyring）</label>
-            <input id=\"password\" type=\"password\" />
-          </div>
-        </div>
-
-        <div class=\"row two-col\">
-          <div>
-            <label>Keyring Service</label>
-            <input id=\"keyringService\" type=\"text\" />
-          </div>
-          <div>
-            <label>Keyring Username</label>
-            <input id=\"keyringUsername\" type=\"text\" />
-          </div>
-        </div>
-
-        <div class=\"row two-col\">
-          <div>
-            <label>场馆（实时拉取）</label>
-            <select id=\"venueSelect\"></select>
-          </div>
-          <div>
-            <label>手动输入场馆</label>
-            <input id=\"venueManual\" type=\"text\" placeholder=\"拉取失败时填写\" />
-          </div>
-        </div>
-
-        <div class=\"btns\">
-          <button id=\"refreshVenue\" class=\"ghost\" type=\"button\">刷新场馆列表</button>
-        </div>
-
-        <div class=\"row\">
-          <label>时段（点击顺序即优先级）</label>
-          <div id=\"slotGrid\" class=\"slot-grid\"></div>
-          <div id=\"slotOrder\" class=\"muted\" style=\"margin-top:6px;\"></div>
-        </div>
-
-        <div class=\"row\">
-          <label class=\"checkline\">
-            <input id=\"fallbackAnySlot\" type=\"checkbox\" />
-            优先时段都失败后，兜底抢当天任意可用时段（最早优先）
-          </label>
-        </div>
-
-        <div class=\"row three-col\">
-          <div>
-            <label>日期策略</label>
-            <select id=\"dateStrategy\">
-              <option value=\"next_week_same_weekday\">next_week_same_weekday</option>
-              <option value=\"offset_days\">offset_days</option>
-            </select>
-          </div>
-          <div>
-            <label>target_date (YYYY-MM-DD)</label>
-            <input id=\"targetDate\" type=\"text\" />
-          </div>
-          <div>
-            <label>date_offset_days</label>
-            <input id=\"dateOffset\" type=\"number\" min=\"0\" max=\"14\" />
-          </div>
-        </div>
-
-        <div class=\"row three-col\">
-          <div>
-            <label>trigger_time</label>
-            <input id=\"triggerTime\" type=\"text\" placeholder=\"11:59:58\" />
-          </div>
-          <div>
-            <label>prewarm_minutes</label>
-            <input id=\"prewarmMinutes\" type=\"number\" min=\"0\" max=\"120\" />
-          </div>
-          <div>
-            <label>keepalive_interval_sec</label>
-            <input id=\"keepaliveSec\" type=\"number\" min=\"5\" max=\"3600\" />
-          </div>
-        </div>
-
-        <div class=\"row two-col\">
-          <div>
-            <label>max_attempts</label>
-            <input id=\"maxAttempts\" type=\"number\" min=\"1\" max=\"5000\" />
-          </div>
-          <div>
-            <label>interval_ms</label>
-            <input id=\"intervalMs\" type=\"number\" min=\"50\" max=\"30000\" />
-          </div>
-        </div>
-
-        <div class=\"row\">
-          <label>账号收件人（逗号或换行分隔）</label>
-          <textarea id=\"toAddrs\"></textarea>
-        </div>
-
-        <hr style=\"margin:16px 0;border:none;border-top:1px solid var(--border);\" />
-        <h2>全局配置</h2>
-        <div class=\"row three-col\">
-          <div>
-            <label>并发账号数 parallel_users</label>
-            <input id=\"parallelUsers\" type=\"number\" min=\"1\" max=\"20\" />
-          </div>
-          <div>
-            <label>SMTP Host</label>
-            <input id=\"smtpHost\" type=\"text\" />
-          </div>
-          <div>
-            <label>SMTP Port</label>
-            <input id=\"smtpPort\" type=\"number\" min=\"1\" max=\"65535\" />
-          </div>
-        </div>
-
-        <div class=\"row three-col\">
-          <div>
-            <label>SMTP User</label>
-            <input id=\"smtpUser\" type=\"text\" />
-          </div>
-          <div>
-            <label>SMTP Password</label>
-            <input id=\"smtpPassword\" type=\"password\" />
-          </div>
-          <div>
-            <label>From</label>
-            <input id=\"fromAddr\" type=\"text\" />
-          </div>
-        </div>
-
-        <div class=\"row two-col\">
-          <label class=\"checkline\"><input id=\"emailEnabled\" type=\"checkbox\" />启用邮件通知</label>
-          <label class=\"checkline\"><input id=\"useTls\" type=\"checkbox\" />SMTP TLS</label>
-        </div>
-
-        <div class=\"btns\">
-          <button id=\"saveBtn\" class=\"primary\" type=\"button\">保存到 config.yaml</button>
-        </div>
-        <div id=\"status\" class=\"status\"></div>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    let slotTemplates = [];
-    let users = [];
-    let currentUserIndex = 0;
-    let venueList = [];
-    let globalConfig = {
-      runtime: { parallel_users: 2 },
-      email: {
-        enabled: false,
-        smtp_host: "",
-        smtp_port: 465,
-        smtp_user: "",
-        smtp_password: "",
-        from_addr: "",
-        use_tls: true,
-      },
-    };
-
-    const userListEl = document.getElementById("userList");
-    const statusEl = document.getElementById("status");
-    const venueSelect = document.getElementById("venueSelect");
-    const fallbackAnySlotEl = document.getElementById("fallbackAnySlot");
-
-    function setStatus(msg, type="") {
-      statusEl.className = "status" + (type ? " " + type : "");
-      statusEl.textContent = msg || "";
-    }
-
-    function parseAddrs(text) {
-      return String(text || "")
-        .split(/[\\n,;]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    }
-
-    function fillVenueSelect(currentVenue) {
-      venueSelect.innerHTML = "";
-      for (const venue of venueList) {
-        const opt = document.createElement("option");
-        opt.value = venue;
-        opt.textContent = venue;
-        venueSelect.appendChild(opt);
-      }
-      if (currentVenue && venueList.includes(currentVenue)) {
-        venueSelect.value = currentVenue;
-      }
-    }
-
-    function currentUser() {
-      return users[currentUserIndex];
-    }
-
-    function renderUserList() {
-      userListEl.innerHTML = "";
-      users.forEach((user, idx) => {
-        const item = document.createElement("div");
-        item.className = "user-item" + (idx === currentUserIndex ? " active" : "");
-        item.onclick = () => {
-          saveUserDraft();
-          currentUserIndex = idx;
-          renderAll();
-        };
-        const left = document.createElement("div");
-        left.textContent = user.id || `user_${idx + 1}`;
-        const pill = document.createElement("span");
-        pill.className = "pill" + (user.enabled ? "" : " off");
-        pill.textContent = user.enabled ? "ON" : "OFF";
-        item.appendChild(left);
-        item.appendChild(pill);
-        userListEl.appendChild(item);
-      });
-    }
-
-    function renderSlots() {
-      const user = currentUser();
-      const grid = document.getElementById("slotGrid");
-      const orderEl = document.getElementById("slotOrder");
-      grid.innerHTML = "";
-      const selected = user.target.slot_priority || [];
-      slotTemplates.forEach((slot) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "slot" + (selected.includes(slot) ? " active" : "");
-        btn.textContent = slot;
-        btn.onclick = () => {
-          const idx = selected.indexOf(slot);
-          if (idx >= 0) selected.splice(idx, 1);
-          else selected.push(slot);
-          renderSlots();
-        };
-        grid.appendChild(btn);
-      });
-      orderEl.textContent = selected.length
-        ? "当前顺序：" + selected.map((s, i) => `${i + 1}.${s}`).join("  ")
-        : "尚未选择时段";
-    }
-
-    function renderUserForm() {
-      const user = currentUser();
-      if (!user) return;
-      document.getElementById("userId").value = user.id || "";
-      document.getElementById("userEnabled").checked = !!user.enabled;
-      document.getElementById("username").value = user.auth.username || "";
-      document.getElementById("password").value = user.auth.password || "";
-      document.getElementById("keyringService").value = user.auth.password_keyring_service || "";
-      document.getElementById("keyringUsername").value = user.auth.password_keyring_username || "";
-      document.getElementById("venueManual").value = user.target.venue_name || "";
-      fillVenueSelect(user.target.venue_name || "");
-      document.getElementById("dateStrategy").value = user.target.date_strategy || "next_week_same_weekday";
-      document.getElementById("targetDate").value = user.target.target_date || "";
-      document.getElementById("dateOffset").value = user.target.date_offset_days ?? 0;
-      fallbackAnySlotEl.checked = user.target.fallback_any_slot !== false;
-      document.getElementById("triggerTime").value = user.strategy.trigger_time || "";
-      document.getElementById("prewarmMinutes").value = user.strategy.prewarm_minutes ?? 5;
-      document.getElementById("keepaliveSec").value = user.strategy.keepalive_interval_sec ?? 30;
-      document.getElementById("maxAttempts").value = user.strategy.max_attempts ?? 120;
-      document.getElementById("intervalMs").value = user.strategy.interval_ms ?? 700;
-      document.getElementById("toAddrs").value = (user.notify.to_addrs || []).join("\\n");
-      renderSlots();
-    }
-
-    function renderGlobalForm() {
-      document.getElementById("parallelUsers").value = globalConfig.runtime.parallel_users ?? 2;
-      document.getElementById("emailEnabled").checked = !!globalConfig.email.enabled;
-      document.getElementById("smtpHost").value = globalConfig.email.smtp_host || "";
-      document.getElementById("smtpPort").value = globalConfig.email.smtp_port ?? 465;
-      document.getElementById("smtpUser").value = globalConfig.email.smtp_user || "";
-      document.getElementById("smtpPassword").value = globalConfig.email.smtp_password || "";
-      document.getElementById("fromAddr").value = globalConfig.email.from_addr || "";
-      document.getElementById("useTls").checked = !!globalConfig.email.use_tls;
-    }
-
-    function saveUserDraft() {
-      const user = currentUser();
-      if (!user) return;
-      user.id = document.getElementById("userId").value.trim();
-      user.enabled = !!document.getElementById("userEnabled").checked;
-      user.auth.username = document.getElementById("username").value.trim();
-      user.auth.password = document.getElementById("password").value;
-      user.auth.password_keyring_service = document.getElementById("keyringService").value.trim() || null;
-      user.auth.password_keyring_username = document.getElementById("keyringUsername").value.trim() || null;
-      user.auth.max_login_rounds = Number(user.auth.max_login_rounds || 5);
-      user.auth.max_captcha_retries_per_round = Number(user.auth.max_captcha_retries_per_round || 8);
-
-      const venueManual = document.getElementById("venueManual").value.trim();
-      const venueSelectValue = venueSelect.value || "";
-      user.target.venue_name = venueManual || venueSelectValue;
-      user.target.field_type = user.target.field_type || "健身房";
-      user.target.date_strategy = document.getElementById("dateStrategy").value;
-      user.target.target_date = document.getElementById("targetDate").value.trim() || null;
-      user.target.date_offset_days = Number(document.getElementById("dateOffset").value || 0);
-      user.target.fallback_any_slot = !!fallbackAnySlotEl.checked;
-
-      user.strategy.trigger_time = document.getElementById("triggerTime").value.trim();
-      user.strategy.prewarm_minutes = Number(document.getElementById("prewarmMinutes").value || 5);
-      user.strategy.keepalive_interval_sec = Number(document.getElementById("keepaliveSec").value || 30);
-      user.strategy.max_attempts = Number(document.getElementById("maxAttempts").value || 120);
-      user.strategy.interval_ms = Number(document.getElementById("intervalMs").value || 700);
-      user.strategy.jitter_ms = Number(user.strategy.jitter_ms || 200);
-
-      user.notify.to_addrs = parseAddrs(document.getElementById("toAddrs").value);
-    }
-
-    function saveGlobalDraft() {
-      globalConfig.runtime.parallel_users = Number(document.getElementById("parallelUsers").value || 2);
-      globalConfig.email.enabled = !!document.getElementById("emailEnabled").checked;
-      globalConfig.email.smtp_host = document.getElementById("smtpHost").value.trim();
-      globalConfig.email.smtp_port = Number(document.getElementById("smtpPort").value || 465);
-      globalConfig.email.smtp_user = document.getElementById("smtpUser").value.trim();
-      globalConfig.email.smtp_password = document.getElementById("smtpPassword").value;
-      globalConfig.email.from_addr = document.getElementById("fromAddr").value.trim();
-      globalConfig.email.use_tls = !!document.getElementById("useTls").checked;
-    }
-
-    function renderAll() {
-      if (!users.length) return;
-      renderUserList();
-      renderUserForm();
-      renderGlobalForm();
-    }
-
-    function defaultUser(id) {
-      return {
-        id,
-        enabled: true,
-        auth: {
-          username: "",
-          password: "",
-          password_keyring_service: "sjtu-gym-bot",
-          password_keyring_username: null,
-          max_login_rounds: 5,
-          max_captcha_retries_per_round: 8,
-        },
-        target: {
-          venue_name: "学生中心",
-          field_type: "健身房",
-          date_strategy: "next_week_same_weekday",
-          target_date: null,
-          fallback_any_slot: true,
-          date_offset_days: 0,
-          slot_priority: [],
-        },
-        strategy: {
-          trigger_time: "11:59:58",
-          prewarm_minutes: 5,
-          keepalive_interval_sec: 30,
-          max_attempts: 120,
-          interval_ms: 700,
-          jitter_ms: 200,
-        },
-        notify: {
-          to_addrs: [],
-        },
-      };
-    }
-
-    async function loadConfig() {
-      const resp = await fetch("/api/config");
-      if (!resp.ok) throw new Error("读取配置失败");
-      const data = await resp.json();
-      slotTemplates = data.slot_templates || [];
-      users = (data.users || []).map((u) => ({...defaultUser(u.id), ...u}));
-      if (!users.length) users = [defaultUser("default")];
-      globalConfig.runtime = data.runtime || { parallel_users: 2 };
-      globalConfig.email = data.email || globalConfig.email;
-      currentUserIndex = 0;
-      renderAll();
-    }
-
-    async function refreshVenues() {
-      const user = currentUser();
-      if (!user) return;
-      saveUserDraft();
-      setStatus("正在拉取场馆列表...");
-      const resp = await fetch(`/api/venues?user_id=${encodeURIComponent(user.id || "")}`);
-      if (!resp.ok) {
-        setStatus("拉取场馆失败，请手填场馆。", "err");
-        return;
-      }
-      const data = await resp.json();
-      venueList = data.venues || [];
-      fillVenueSelect(user.target.venue_name || "");
-      if (!venueList.length) {
-        setStatus(data.error || "未获取到场馆，已切换手填。", "err");
-      } else {
-        setStatus("场馆列表已更新。", "ok");
-      }
-    }
-
-    function validateBeforeSave() {
-      if (!users.length) return "至少需要一个账号";
-      const ids = new Set();
-      for (const user of users) {
-        if (!user.id) return "账号 ID 不能为空";
-        if (ids.has(user.id)) return `账号 ID 重复: ${user.id}`;
-        ids.add(user.id);
-        if (user.enabled && !(user.target.slot_priority || []).length) {
-          return `启用账号 ${user.id} 至少选择一个时段`;
-        }
-      }
-      return "";
-    }
-
-    async function saveConfig() {
-      saveUserDraft();
-      saveGlobalDraft();
-      const err = validateBeforeSave();
-      if (err) {
-        setStatus(err, "err");
-        return;
-      }
-
-      const payload = {
-        runtime: globalConfig.runtime,
-        email: globalConfig.email,
-        users,
-      };
-
-      const resp = await fetch("/api/config", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(payload),
-      });
-      if (!resp.ok) {
-        const text = await resp.text();
-        setStatus("保存失败：" + text, "err");
-        return;
-      }
-      setStatus("保存成功，config.yaml 已更新。", "ok");
-    }
-
-    document.getElementById("addUserBtn").onclick = () => {
-      saveUserDraft();
-      const id = `user_${users.length + 1}`;
-      users.push(defaultUser(id));
-      currentUserIndex = users.length - 1;
-      renderAll();
-    };
-
-    document.getElementById("removeUserBtn").onclick = () => {
-      if (users.length <= 1) {
-        setStatus("至少保留一个账号。", "err");
-        return;
-      }
-      users.splice(currentUserIndex, 1);
-      currentUserIndex = Math.max(0, Math.min(currentUserIndex, users.length - 1));
-      renderAll();
-    };
-
-    document.getElementById("refreshVenue").onclick = refreshVenues;
-    document.getElementById("saveBtn").onclick = saveConfig;
-
-    (async () => {
-      try {
-        await loadConfig();
-        await refreshVenues();
-      } catch (e) {
-        setStatus("初始化失败：" + (e.message || e), "err");
-      }
-    })();
-  </script>
-</body>
-</html>
-"""

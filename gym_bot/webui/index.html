@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gym Config UI</title>
+  <link rel="stylesheet" href="/webui/styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <h1>Gym 多账号配置控制台</h1>
+    <div class="muted">前端与后端已分离：页面脚本在 <code>webui/app.js</code>，接口在 <code>/api/*</code>。</div>
+
+    <div class="layout">
+      <aside class="card">
+        <h2>账号列表</h2>
+        <div class="btns">
+          <button id="addUserBtn" class="ghost" type="button">新增账号</button>
+          <button id="removeUserBtn" class="danger" type="button">删除当前</button>
+        </div>
+        <div id="userList" class="user-list"></div>
+      </aside>
+
+      <main class="card">
+        <h2>账号配置</h2>
+
+        <div class="row two-col">
+          <div>
+            <label>账号 ID</label>
+            <input id="userId" type="text" />
+          </div>
+          <div>
+            <label class="checkline">
+              <input id="userEnabled" type="checkbox" />
+              启用该账号
+            </label>
+          </div>
+        </div>
+
+        <div class="row two-col">
+          <div>
+            <label>jAccount 用户名</label>
+            <input id="username" type="text" />
+          </div>
+          <div>
+            <label>密码（可留空走 keyring）</label>
+            <input id="password" type="password" />
+          </div>
+        </div>
+
+        <div class="row two-col">
+          <div>
+            <label>Keyring Service</label>
+            <input id="keyringService" type="text" />
+          </div>
+          <div>
+            <label>Keyring Username</label>
+            <input id="keyringUsername" type="text" />
+          </div>
+        </div>
+
+        <div class="row two-col">
+          <div>
+            <label>场馆（实时拉取）</label>
+            <select id="venueSelect"></select>
+          </div>
+          <div>
+            <label>手动输入场馆</label>
+            <input id="venueManual" type="text" placeholder="拉取失败时填写" />
+          </div>
+        </div>
+
+        <div class="btns">
+          <button id="refreshVenue" class="ghost" type="button">刷新场馆列表</button>
+        </div>
+
+        <div class="row">
+          <label>时段（点击顺序即优先级）</label>
+          <div id="slotGrid" class="slot-grid"></div>
+          <div id="slotOrder" class="muted"></div>
+        </div>
+
+        <div class="row">
+          <label class="checkline">
+            <input id="fallbackAnySlot" type="checkbox" />
+            优先时段都失败后，兜底抢当天任意可用时段（最早优先）
+          </label>
+        </div>
+
+        <div class="row three-col">
+          <div>
+            <label>日期策略</label>
+            <select id="dateStrategy">
+              <option value="next_week_same_weekday">next_week_same_weekday</option>
+              <option value="offset_days">offset_days</option>
+            </select>
+          </div>
+          <div>
+            <label>target_date (YYYY-MM-DD)</label>
+            <input id="targetDate" type="text" />
+          </div>
+          <div>
+            <label>date_offset_days</label>
+            <input id="dateOffset" type="number" min="0" max="14" />
+          </div>
+        </div>
+
+        <div class="row three-col">
+          <div>
+            <label>trigger_time</label>
+            <input id="triggerTime" type="text" placeholder="11:59:58" />
+          </div>
+          <div>
+            <label>prewarm_minutes</label>
+            <input id="prewarmMinutes" type="number" min="0" max="120" />
+          </div>
+          <div>
+            <label>keepalive_interval_sec</label>
+            <input id="keepaliveSec" type="number" min="5" max="3600" />
+          </div>
+        </div>
+
+        <div class="row two-col">
+          <div>
+            <label>max_attempts</label>
+            <input id="maxAttempts" type="number" min="1" max="5000" />
+          </div>
+          <div>
+            <label>interval_ms</label>
+            <input id="intervalMs" type="number" min="50" max="30000" />
+          </div>
+        </div>
+
+        <div class="row">
+          <label>账号收件人（逗号或换行分隔）</label>
+          <textarea id="toAddrs"></textarea>
+        </div>
+
+        <hr />
+        <h2>全局配置</h2>
+
+        <div class="row three-col">
+          <div>
+            <label>并发账号数 parallel_users</label>
+            <input id="parallelUsers" type="number" min="1" max="20" />
+          </div>
+          <div>
+            <label>SMTP Host</label>
+            <input id="smtpHost" type="text" />
+          </div>
+          <div>
+            <label>SMTP Port</label>
+            <input id="smtpPort" type="number" min="1" max="65535" />
+          </div>
+        </div>
+
+        <div class="row three-col">
+          <div>
+            <label>SMTP User</label>
+            <input id="smtpUser" type="text" />
+          </div>
+          <div>
+            <label>SMTP Password</label>
+            <input id="smtpPassword" type="password" />
+          </div>
+          <div>
+            <label>From</label>
+            <input id="fromAddr" type="text" />
+          </div>
+        </div>
+
+        <div class="row two-col">
+          <label class="checkline"><input id="emailEnabled" type="checkbox" />启用邮件通知</label>
+          <label class="checkline"><input id="useTls" type="checkbox" />SMTP TLS</label>
+        </div>
+
+        <hr />
+        <h2>自动任务（Cron）</h2>
+
+        <div class="row two-col">
+          <label class="checkline"><input id="schedulerEnabled" type="checkbox" />启用每日自动任务</label>
+          <div>
+            <label>daily_time (HH:MM)</label>
+            <input id="schedulerDailyTime" type="text" placeholder="11:55" />
+          </div>
+        </div>
+
+        <div class="row">
+          <label>生成命令（只读）</label>
+          <textarea id="schedulerCommand" readonly></textarea>
+        </div>
+
+        <div class="row">
+          <div id="schedulerStatus" class="muted"></div>
+        </div>
+
+        <div class="btns">
+          <button id="refreshSchedulerBtn" class="ghost" type="button">刷新任务状态</button>
+          <button id="applySchedulerBtn" class="ghost" type="button">应用到系统任务</button>
+          <button id="removeSchedulerBtn" class="danger" type="button">移除系统任务</button>
+        </div>
+
+        <div class="btns">
+          <button id="saveBtn" class="primary" type="button">保存到 config.yaml</button>
+        </div>
+
+        <div id="status" class="status"></div>
+      </main>
+    </div>
+  </div>
+
+  <script src="/webui/app.js"></script>
+</body>
+</html>

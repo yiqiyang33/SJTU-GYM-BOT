@@ -3,6 +3,9 @@ runtime:
   timezone: Asia/Shanghai
   slow_mo_ms: 0
   parallel_users: 2
+  scheduler:
+    enabled: true
+    daily_time: "11:55"
   artifacts_dir: artifacts
   artifacts_cleanup_enabled: true
   artifacts_retention_days: 7

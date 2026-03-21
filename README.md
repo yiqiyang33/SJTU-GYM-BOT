@@ -22,6 +22,7 @@ Key fields:
 
 - `users[]`: multi-account config (`id/enabled/auth/target/strategy/notify.to_addrs`)
 - `runtime.parallel_users`: concurrent users, default `2`
+- `runtime.scheduler`: cron scheduler config (`enabled`, `daily_time`)
 - `notify.email`: global SMTP sender config (shared by all users)
 - `users[].notify.to_addrs`: per-user recipients
 - Recommended: keep config in `users[]` only (no duplicate top-level `auth/target/strategy`)
@@ -48,17 +49,17 @@ python -m gym_bot config-ui --config config.yaml --host 127.0.0.1 --port 8787
 
 Output JSON includes aggregated `users[]` per-account result.
 
-### `run.sh` (recommended with cron)
+### `run.sh`
 
 ```bash
 bash run.sh
 bash run.sh --verbose
 ```
 
-Cron example (daily 11:55):
+Cron example (daily 11:55, direct conda):
 
 ```bash
-55 11 * * * cd /Users/yiqiyang/Documents/code/gym && bash run.sh >> cron.log 2>&1
+55 11 * * * /bin/bash -lc 'cd /Users/yiqiyang/Documents/code/gym && /opt/anaconda3/bin/conda run --live-stream -n sjtu-gym-bot python -m gym_bot scheduled-run --config config.yaml' >> /Users/yiqiyang/Documents/code/gym/cron.log 2>&1
 ```
 
 If using keyring:
@@ -82,7 +83,10 @@ UI supports:
 - Multi-user management: add/remove/switch/enable users
 - Per-user edit: jaccount, venue, slots, date/trigger strategy, recipients
 - Global edit: SMTP + `parallel_users`
+- Scheduler edit: daily cron time (`runtime.scheduler.daily_time`) and enable switch
+- Scheduler ops: check status / apply to crontab / remove from crontab
 - Save directly to `config.yaml`
+- Frontend/backend separation: backend APIs in `gym_bot/config_ui.py`, frontend assets in `gym_bot/webui/` (`index.html`, `app.js`, `styles.css`)
 
 ## 5) Modes
 
