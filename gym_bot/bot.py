@@ -530,6 +530,7 @@ class GymBookingBot:
             "https://sports.sjtu.edu.cn/pc/#/Venue/0",
             "https://sports.sjtu.edu.cn/pc/#/Venue/1",
         ]
+        last_state: dict[str, Any] = {}
 
         for url in candidate_urls:
             page.goto(url, wait_until="domcontentloaded")
@@ -539,28 +540,34 @@ class GymBookingBot:
             if self._open_target_venue_from_current_page(page):
                 self._snapshot(page, "target_venue_ready")
                 return True
+            last_state = self._venue_list_state(page, self.config.target.venue_name)
 
         self.notifier.error(
             "failed to reach target venue page",
-            {"venue": self.config.target.venue_name, "current_url": page.url},
+            {"venue": self.config.target.venue_name, "current_url": page.url, "venue_list_state": last_state},
         )
         return False
 
     def _open_target_venue_from_current_page(self, page: Page) -> bool:
-        self._fill_search_input(page, self.config.target.venue_name)
-        page.wait_for_timeout(700)
+        for _ in range(3):
+            self._fill_search_input(page, self.config.target.venue_name)
+            page.wait_for_timeout(400)
+            self._wait_for_venue_list_ready(page, self.config.target.venue_name, timeout_ms=4200)
 
-        clicked = self._click_venue_card(page, self.config.target.venue_name)
-        if not clicked:
-            clicked = self._click_text(page, self.config.target.venue_name)
-        if not clicked:
-            return False
-        page.wait_for_timeout(1300)
+            clicked = self._click_venue_card(page, self.config.target.venue_name)
+            if not clicked:
+                clicked = self._click_text(page, self.config.target.venue_name)
+            if not clicked:
+                continue
 
-        self._select_field_type(page)
-        self._select_target_date(page)
-        page.wait_for_timeout(500)
-        return self._is_target_booking_page(page)
+            page.wait_for_timeout(900)
+            self._wait_for_loading_idle(page, timeout_ms=3200)
+            self._select_field_type(page)
+            self._select_target_date(page)
+            self._wait_for_loading_idle(page, timeout_ms=2500)
+            if self._wait_until_target_booking_page(page, timeout_ms=3200):
+                return True
+        return False
 
     def _is_target_booking_page(self, page: Page) -> bool:
         url = page.url.lower()
@@ -782,6 +789,7 @@ class GymBookingBot:
                 )
                 if result is not None:
                     return result
+                self._recover_after_unsuccessful_slot_attempt(page, attempt=attempt, slot=slot, source="priority")
 
             if self.config.target.fallback_any_slot:
                 clicked, fallback_slot, fallback_detail = self._click_any_available_slot(
@@ -802,6 +810,12 @@ class GymBookingBot:
                     )
                     if result is not None:
                         return result
+                    self._recover_after_unsuccessful_slot_attempt(
+                        page,
+                        attempt=attempt,
+                        slot=fallback_slot,
+                        source="fallback_any_slot",
+                    )
                 else:
                     self.notifier.info(
                         "fallback slot not available",
@@ -868,9 +882,10 @@ class GymBookingBot:
         baseline_order_ids.discard(None)
 
         event_cursor = len(self._network_events)
-        submit_detail = self._submit_order(page, event_cursor)
+        submit_detail = self._submit_order(page, event_cursor, baseline_order_ids)
         ui_hints_after_submit = self._collect_ui_hints(page)
         self._remember_ui_hints(ui_hints_after_submit)
+        page_state = self._page_state_snapshot(page)
         if not submit_detail.get("submitted"):
             failure_reason = {
                 "slot": slot,
@@ -880,6 +895,7 @@ class GymBookingBot:
                 "slot_click": slot_click_detail,
                 "submit_detail": submit_detail,
                 "ui_hints": ui_hints_after_submit,
+                "page_state": page_state,
             }
             self.notifier.info("booking step failed", failure_reason)
             self.artifacts.write_json(f"attempt_{attempt}_{slot}_{source}_submit_failed", failure_reason)
@@ -927,6 +943,7 @@ class GymBookingBot:
             "slot_click": slot_click_detail,
             "submit_detail": submit_detail,
             "ui_hints_after_submit": ui_hints_after_submit,
+            "page_state": page_state,
             "verification": verify,
         }
         self.notifier.info("booking not confirmed", failure_reason)
@@ -1129,7 +1146,7 @@ class GymBookingBot:
         except Error:
             return {"supported": False, "reason": "playwright_eval_error"}
 
-    def _submit_order(self, page: Page, event_cursor: int) -> dict[str, Any]:
+    def _submit_order(self, page: Page, event_cursor: int, known_order_ids: set[str]) -> dict[str, Any]:
         detail: dict[str, Any] = {
             "immediate_clicked": False,
             "agreement_clicked": False,
@@ -1158,9 +1175,14 @@ class GymBookingBot:
 
         page.wait_for_timeout(1200)
         refs_after = self._order_refs_from_events(event_cursor)
-        if refs_after:
+        new_refs = [ref for ref in refs_after if ref not in known_order_ids]
+        page_ref = self._extract_order_ref(page)
+        direct_page_ref = bool(page_ref and page_ref not in known_order_ids and self._is_order_detail_url(page.url))
+        if new_refs or direct_page_ref:
             detail["direct_submit_detected"] = True
             detail["submitted"] = True
+            detail["direct_submit_refs"] = new_refs
+            detail["direct_submit_page_ref"] = page_ref
         return detail
 
     def _click_first_text(self, page: Page, texts: list[str]) -> tuple[bool, str | None]:
@@ -1361,10 +1383,155 @@ class GymBookingBot:
         try:
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(1000)
+            self._wait_for_loading_idle(page, timeout_ms=2500)
             self._select_field_type(page)
             self._select_target_date(page)
+            self._wait_for_loading_idle(page, timeout_ms=1800)
         except Error:
             self._open_target_venue(page)
+
+    def _recover_after_unsuccessful_slot_attempt(self, page: Page, attempt: int, slot: str, source: str) -> None:
+        self.notifier.info(
+            "recovering page after unsuccessful slot attempt",
+            {
+                "attempt": attempt,
+                "slot": slot,
+                "source": source,
+                "page_state": self._page_state_snapshot(page),
+            },
+        )
+        self._refresh_for_next_attempt(page)
+
+    def _wait_for_loading_idle(self, page: Page, timeout_ms: int = 4000) -> bool:
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            try:
+                loading_visible = page.evaluate(
+                    """
+                    () => {
+                      const isVisible = (el) => {
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                      };
+                      return Array.from(document.querySelectorAll('.el-loading-mask')).some(isVisible);
+                    }
+                    """
+                )
+            except Error:
+                return False
+            if not bool(loading_visible):
+                return True
+            page.wait_for_timeout(200)
+        return False
+
+    def _wait_for_venue_list_ready(self, page: Page, venue_name: str, timeout_ms: int = 4000) -> dict[str, Any]:
+        deadline = time.time() + timeout_ms / 1000.0
+        last_state: dict[str, Any] = {}
+        while time.time() < deadline:
+            last_state = self._venue_list_state(page, venue_name)
+            if last_state.get("matching") and not last_state.get("loading_visible"):
+                return last_state
+            page.wait_for_timeout(250)
+        return last_state
+
+    def _wait_until_target_booking_page(self, page: Page, timeout_ms: int = 4000) -> bool:
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            if self._is_target_booking_page(page):
+                return True
+            page.wait_for_timeout(250)
+        return self._is_target_booking_page(page)
+
+    def _page_state_snapshot(self, page: Page) -> dict[str, Any]:
+        try:
+            value = page.evaluate(
+                """
+                () => {
+                  const isVisible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                  };
+                  const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+
+                  const dialogTitles = Array.from(document.querySelectorAll('.el-dialog__wrapper .el-dialog__title'))
+                    .filter(isVisible)
+                    .map((el) => clean(el.textContent))
+                    .filter(Boolean)
+                    .slice(0, 6);
+                  const summarySlots = Array.from(document.querySelectorAll('.textrow .el-col-15'))
+                    .map((el) => clean(el.textContent))
+                    .filter((text) => /\\d{2}:\\d{2}-\\d{2}:\\d{2}/.test(text))
+                    .slice(0, 8);
+                  const selectedSeats = Array.from(document.querySelectorAll('.inner-seat.selected-seat'))
+                    .filter(isVisible)
+                    .length;
+                  const loadingVisible = Array.from(document.querySelectorAll('.el-loading-mask')).some(isVisible);
+                  const verifyVisible = Array.from(document.querySelectorAll('.verifybox, .verify-bar-area'))
+                    .some(isVisible);
+                  return {
+                    dialog_titles: dialogTitles,
+                    summary_slots: summarySlots,
+                    selected_seat_count: selectedSeats,
+                    loading_visible: loadingVisible,
+                    verify_visible: verifyVisible,
+                    url: window.location.href,
+                  };
+                }
+                """
+            )
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
+
+    def _venue_list_state(self, page: Page, venue_name: str) -> dict[str, Any]:
+        try:
+            value = page.evaluate(
+                """
+                (venueName) => {
+                  const isVisible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                  };
+                  const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+                  const normalize = (text) => clean(text).replace(/\\s+/g, '').toLowerCase();
+
+                  const cards = Array.from(document.querySelectorAll('ul.cardUl li, .cardUl li, .el-card.iscard'))
+                    .filter(isVisible);
+                  const titles = cards
+                    .map((el) => clean((el.querySelector('h3') || el).textContent))
+                    .filter(Boolean)
+                    .slice(0, 8);
+                  const loadingVisible = Array.from(document.querySelectorAll('.el-loading-mask')).some(isVisible);
+                  const verifyVisible = Array.from(document.querySelectorAll('.verifybox, .verify-bar-area'))
+                    .some(isVisible);
+                  const searchInput = document.querySelector(
+                    "input[placeholder*='场馆'], input[placeholder*='名称'], input[placeholder*='搜索']"
+                  );
+                  const wanted = normalize(venueName);
+                  return {
+                    loading_visible: loadingVisible,
+                    verify_visible: verifyVisible,
+                    card_count: cards.length,
+                    titles,
+                    matching: wanted ? titles.some((text) => normalize(text).includes(wanted)) : titles.length > 0,
+                    search_value: searchInput ? clean(searchInput.value) : "",
+                  };
+                }
+                """,
+                venue_name,
+            )
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
 
     def _target_date_iso(self) -> str:
         if self._target_date is None:
