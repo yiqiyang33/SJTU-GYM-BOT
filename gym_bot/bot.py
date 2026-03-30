@@ -7,12 +7,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import ddddocr
 from loguru import logger
-from playwright.sync_api import Browser, BrowserContext, Error, Locator, Page, Playwright, sync_playwright
+from playwright.sync_api import BrowserContext, Error, Locator, Page, Playwright, sync_playwright
 
 from gym_bot.artifacts import ArtifactWriter
 from gym_bot.config import AppConfig
@@ -79,6 +80,13 @@ POST_LOGIN_KEYWORDS = ["退出", "个人信息", "我的订单", "我的预约",
 LOGIN_ERROR_KEYWORDS = ["用户名或密码错误", "登录失败", "密码错误", "账号错误", "认证失败"]
 CAPTCHA_ERROR_KEYWORDS = ["验证码错误", "验证码不正确", "验证码有误", "验证码过期"]
 CAPTCHA_MISSING_KEYWORDS = ["请输入验证码", "请输入图形验证码"]
+TWO_FACTOR_PAGE_KEYWORDS = ["请进行二次验证", "您需要完成验证后才能继续登录", "信任此浏览器/应用"]
+TWO_FACTOR_CHANNEL_LABELS = {
+    "交我办消息": "app",
+    "邮箱": "email",
+    "短信": "sms",
+    "微信": "wechat",
+}
 
 SEARCH_INPUT_SELECTORS = [
     "input[placeholder*='场馆']",
@@ -108,6 +116,8 @@ SUBMIT_ORDER_BUTTON_TEXTS = [
     "确认订单",
 ]
 
+MAX_TARGET_DATE_WAIT_CYCLES = 240
+
 ORDER_RELATED_URL_KEYWORDS = [
     "order",
     "appoint",
@@ -122,6 +132,7 @@ ORDER_DETAIL_URL_KEYWORDS = [
     "paymentresult",
     "/order",
 ]
+USE_CONFIG_MAX_ATTEMPTS = object()
 
 
 @dataclass
@@ -134,10 +145,19 @@ class RunResult:
 
 
 class GymBookingBot:
-    def __init__(self, config: AppConfig, mode: str, user_id: str | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        mode: str,
+        user_id: str | None = None,
+        target_date_override: str | None = None,
+        until_success_timeout_minutes_override: int | None = None,
+    ) -> None:
         self.config = config
         self.mode = mode
         self.user_id = user_id
+        self.target_date_override = target_date_override
+        self.until_success_timeout_minutes_override = until_success_timeout_minutes_override
         self.run_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
         self.artifacts = ArtifactWriter(
             config.runtime.artifacts_dir,
@@ -155,6 +175,7 @@ class GymBookingBot:
         self._network_events: list[dict[str, Any]] = []
         self._target_date: date | None = None
         self._recent_ui_hints: list[str] = []
+        self._last_login_issue: str | None = None
 
     def execute(self) -> RunResult:
         self.notifier.info("bot started", {"mode": self.mode, "run_id": self.run_id, "user_id": self.user_id})
@@ -169,16 +190,18 @@ class GymBookingBot:
         return result
 
     def _run_playwright(self, playwright: Playwright) -> RunResult:
-        browser: Browser | None = None
         context: BrowserContext | None = None
         page: Page | None = None
         try:
-            browser = playwright.chromium.launch(
+            profile_dir = self._browser_profile_dir()
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            context = playwright.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
                 headless=self.config.runtime.headless,
                 slow_mo=self.config.runtime.slow_mo_ms,
+                locale="zh-CN",
             )
-            context = browser.new_context(locale="zh-CN")
-            page = context.new_page()
+            page = context.pages[0] if context.pages else context.new_page()
             page.set_default_timeout(self.config.runtime.action_timeout_ms)
             page.set_default_navigation_timeout(self.config.runtime.navigation_timeout_ms)
             page.on("response", self._on_response)
@@ -195,10 +218,14 @@ class GymBookingBot:
 
             if not self._login(page):
                 self._snapshot(page, "login_failed")
-                return RunResult(mode=self.mode, success=False, message="login failed")
+                return RunResult(mode=self.mode, success=False, message=self._failure_message("login failed"))
 
             if self.mode == "login-test":
                 return RunResult(mode=self.mode, success=True, message="login-test passed")
+
+            until_success_deadline: datetime | None = None
+            if self.mode == "run-until-success":
+                until_success_deadline = self._until_success_deadline()
 
             if not self._open_target_venue(page):
                 self._snapshot(page, "open_target_failed")
@@ -214,6 +241,9 @@ class GymBookingBot:
                     details={"slot_state": slot_state},
                 )
 
+            if self.mode == "run-until-success":
+                return self._run_until_success(page, deadline=until_success_deadline)
+
             sleep_until_trigger(self.config.strategy.trigger_time, self.config.runtime.timezone)
             return self._booking_loop(page)
         except Exception as exc:
@@ -223,8 +253,6 @@ class GymBookingBot:
         finally:
             if context is not None:
                 context.close()
-            if browser is not None:
-                browser.close()
 
     def _scheduled_run(self, page: Page) -> RunResult:
         trigger_dt = self._trigger_datetime_today()
@@ -251,16 +279,30 @@ class GymBookingBot:
 
         if not self._ensure_ready_session(page):
             self._snapshot(page, "scheduled_prewarm_failed")
-            return RunResult(mode=self.mode, success=False, message="scheduled prewarm failed")
+            return RunResult(mode=self.mode, success=False, message=self._failure_message("scheduled prewarm failed"))
 
         now = now_in_tz(self.config.runtime.timezone)
         if now < trigger_dt:
             keepalive_ok = self._keepalive_until_trigger(page, trigger_dt)
             if not keepalive_ok:
                 self._snapshot(page, "scheduled_keepalive_failed")
-                return RunResult(mode=self.mode, success=False, message="scheduled keepalive failed")
+                return RunResult(mode=self.mode, success=False, message=self._failure_message("scheduled keepalive failed"))
 
         return self._booking_loop(page)
+
+    def _run_until_success(self, page: Page, deadline: datetime | None = None) -> RunResult:
+        if deadline is None:
+            deadline = self._until_success_deadline()
+        timeout_minutes = self._until_success_timeout_minutes()
+        self.notifier.info(
+            "run-until-success started",
+            {
+                "target_date": self._target_date_iso(),
+                "timeout_minutes": timeout_minutes,
+                "deadline": deadline.isoformat(),
+            },
+        )
+        return self._booking_loop(page, max_attempts=None, deadline=deadline)
 
     def _trigger_datetime_today(self) -> datetime:
         trigger_time = self.config.strategy.trigger_time
@@ -346,6 +388,7 @@ class GymBookingBot:
                     return False
 
     def _login(self, page: Page) -> bool:
+        self._last_login_issue = None
         for login_round in range(1, self.config.auth.max_login_rounds + 1):
             self.notifier.info("login round", {"round": login_round})
             self._open_home(page)
@@ -353,7 +396,12 @@ class GymBookingBot:
             page.wait_for_timeout(800)
             self._switch_to_password_login_if_needed(page)
 
+            if self._handle_two_factor_requirement(page, login_round):
+                return False
+
             if not self._fill_login_credentials(page):
+                if self._handle_two_factor_requirement(page, login_round):
+                    return False
                 self.notifier.error("username/password input not found", {})
                 continue
 
@@ -385,8 +433,12 @@ class GymBookingBot:
 
                 page.wait_for_timeout(1800)
                 if self._is_logged_in(page):
+                    self._last_login_issue = None
                     self.notifier.success("login success", {"round": login_round, "try": captcha_try})
                     return True
+
+                if self._handle_two_factor_requirement(page, login_round):
+                    return False
 
                 body_text = self._body_text(page)
                 if any(keyword in body_text for keyword in CAPTCHA_ERROR_KEYWORDS):
@@ -410,6 +462,41 @@ class GymBookingBot:
 
             self._snapshot(page, f"login_round_{login_round}_failed")
         return False
+
+    def _handle_two_factor_requirement(self, page: Page, login_round: int) -> bool:
+        issue = self._two_factor_issue(page)
+        if issue is None:
+            return False
+        self._last_login_issue = issue
+        payload: dict[str, Any] = {"round": login_round, "url": page.url}
+        channels = self._two_factor_channels(page)
+        if channels:
+            payload["channels"] = channels
+        self.notifier.error("two-factor verification required", payload)
+        self._snapshot(page, f"login_round_{login_round}_two_factor_required")
+        return True
+
+    def _two_factor_issue(self, page: Page) -> str | None:
+        if not self._is_two_factor_page(page):
+            return None
+        channels = self._two_factor_channels(page)
+        if channels:
+            return f"jaccount two-factor verification required via {', '.join(channels)}"
+        return "jaccount two-factor verification required"
+
+    def _two_factor_channels(self, page: Page) -> list[str]:
+        body_text = self._body_text(page)
+        return [name for label, name in TWO_FACTOR_CHANNEL_LABELS.items() if label in body_text]
+
+    def _is_two_factor_page(self, page: Page) -> bool:
+        if "jaccount.sjtu.edu.cn" not in page.url:
+            return False
+        body_text = self._body_text(page)
+        if "获取验证码" in body_text and "信任此浏览器/应用" in body_text:
+            return True
+        return all(keyword in body_text for keyword in TWO_FACTOR_PAGE_KEYWORDS[:2]) or any(
+            keyword in body_text for keyword in TWO_FACTOR_PAGE_KEYWORDS
+        )
 
     def _fill_login_credentials(self, page: Page) -> bool:
         user_ok = self._fill_if_exists(page, USERNAME_SELECTORS, self.config.auth.username)
@@ -475,10 +562,24 @@ class GymBookingBot:
         page.goto(self.config.runtime.base_url, wait_until="domcontentloaded")
         page.wait_for_timeout(1200)
 
+    def _browser_profile_dir(self) -> Path:
+        return self.artifacts.base_dir.parent / ".playwright_profiles" / self._profile_key()
+
+    def _profile_key(self) -> str:
+        raw = (self.user_id or self.config.auth.username or "default").strip()
+        normalized = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+        return normalized or "default"
+
+    def _failure_message(self, default: str) -> str:
+        if not self._last_login_issue:
+            return default
+        return f"{default}: {self._last_login_issue}"
+
     def _resolve_target_date(self) -> date:
         today = now_in_tz(self.config.runtime.timezone).date()
-        if self.config.target.target_date:
-            target = date.fromisoformat(self.config.target.target_date)
+        target_date_text = self.target_date_override or self.config.target.target_date
+        if target_date_text:
+            target = date.fromisoformat(target_date_text)
             if target < today:
                 raise ValueError(
                     f"target.target_date={target.isoformat()} is in the past; today={today.isoformat()}"
@@ -690,7 +791,7 @@ class GymBookingBot:
             pass
 
         clicked = self._click_by_date_text(page, target_str)
-        if clicked:
+        if clicked and self._is_target_date_active(page):
             page.wait_for_timeout(450)
             return True
 
@@ -699,7 +800,19 @@ class GymBookingBot:
             "target date tab not found, fallback by offset",
             {"target_date": target_str, "fallback_offset": fallback_offset},
         )
-        return self._select_date_offset(page, fallback_offset)
+        selected = self._select_date_offset(page, fallback_offset)
+        if not selected:
+            return False
+
+        active_date = self._active_booking_tab_date(page)
+        if active_date == target_str:
+            return True
+
+        self.notifier.info(
+            "target date fallback selected unexpected tab",
+            {"target_date": target_str, "active_date": active_date},
+        )
+        return False
 
     def _click_by_date_text(self, page: Page, target_date: str) -> bool:
         month_day = target_date[5:]
@@ -747,6 +860,41 @@ class GymBookingBot:
         except Error:
             return False
 
+    def _active_booking_tab_date(self, page: Page) -> str | None:
+        script = """
+        () => {
+          const tabs = Array.from(document.querySelectorAll('.el-tabs__item.is-active[id^="tab-"]'));
+          for (const tab of tabs) {
+            const id = String(tab.id || '');
+            const match = id.match(/^tab-(\\d{4}-\\d{2}-\\d{2})$/);
+            if (match) return match[1];
+          }
+          return null;
+        }
+        """
+        try:
+            value = page.evaluate(script)
+            if isinstance(value, str) and value:
+                return value
+            return None
+        except Error:
+            return None
+
+    def _is_target_date_active(self, page: Page) -> bool:
+        if self._target_date is None:
+            return True
+        return self._active_booking_tab_date(page) == self._target_date.isoformat()
+
+    def _ensure_target_date_ready(self, page: Page) -> bool:
+        if self._target_date is None:
+            return True
+        if self._is_target_date_active(page):
+            return True
+        if not self._select_target_date(page):
+            return False
+        self._wait_for_loading_idle(page, timeout_ms=1800)
+        return self._is_target_date_active(page)
+
     def _collect_slot_state(self, page: Page) -> dict[str, dict[str, Any]]:
         state: dict[str, dict[str, Any]] = {}
         for slot in self.config.target.slot_priority:
@@ -755,23 +903,62 @@ class GymBookingBot:
         self.notifier.info("slot_state", state)
         return state
 
-    def _booking_loop(self, page: Page) -> RunResult:
-        for attempt in range(1, self.config.strategy.max_attempts + 1):
+    def _booking_loop(
+        self,
+        page: Page,
+        max_attempts: int | None | object = USE_CONFIG_MAX_ATTEMPTS,
+        deadline: datetime | None = None,
+    ) -> RunResult:
+        attempt_limit = self.config.strategy.max_attempts if max_attempts is USE_CONFIG_MAX_ATTEMPTS else max_attempts
+        attempt = 1
+        target_date_wait_cycles = 0
+        while attempt_limit is None or attempt <= attempt_limit:
+            timeout_result = self._booking_timeout_result(deadline)
+            if timeout_result is not None:
+                return timeout_result
+            if not self._ensure_target_date_ready(page):
+                target_date_wait_cycles += 1
+                active_date = self._active_booking_tab_date(page)
+                self.notifier.info(
+                    "target date not ready yet, waiting",
+                    {
+                        "target_date": self._target_date_iso(),
+                        "active_date": active_date,
+                        "wait_cycle": target_date_wait_cycles,
+                    },
+                )
+                if target_date_wait_cycles >= MAX_TARGET_DATE_WAIT_CYCLES:
+                    return RunResult(
+                        mode=self.mode,
+                        success=False,
+                        message="target date not available yet",
+                        details={
+                            "target_date": self._target_date_iso(),
+                            "active_date": active_date,
+                            "wait_cycles": target_date_wait_cycles,
+                            "ui_hints_recent": self._recent_ui_hints[-10:],
+                        },
+                    )
+                self._refresh_for_next_attempt(page)
+                self._sleep_before_next_attempt(deadline)
+                continue
+            target_date_wait_cycles = 0
             self.notifier.info(
                 "booking attempt",
                 {
                     "attempt": attempt,
                     "slot_priority": self.config.target.slot_priority,
                     "fallback_any_slot": self.config.target.fallback_any_slot,
+                    **self._booking_window_meta(deadline),
                 },
             )
             if not self._is_target_booking_page(page):
-                if not self._open_target_venue(page):
+                if not self._recover_booking_ready_session(page, attempt):
                     self.notifier.error("failed to reopen target page before booking", {"attempt": attempt})
                     self._snapshot(page, f"attempt_{attempt}_target_page_unavailable")
-                    if attempt < self.config.strategy.max_attempts:
-                        interval = self._sleep_interval_seconds()
-                        time.sleep(interval)
+                    if self._should_continue_booking(attempt, attempt_limit, deadline):
+                        self._sleep_before_next_attempt(deadline)
+                        attempt += 1
                     continue
 
             for slot in self.config.target.slot_priority:
@@ -823,11 +1010,71 @@ class GymBookingBot:
                     )
 
             self._snapshot(page, f"attempt_{attempt}_no_success")
-            if attempt < self.config.strategy.max_attempts:
+            if self._should_continue_booking(attempt, attempt_limit, deadline):
                 self._refresh_for_next_attempt(page)
-                interval = self._sleep_interval_seconds()
-                time.sleep(interval)
+                self._sleep_before_next_attempt(deadline)
+                attempt += 1
+                continue
+            break
 
+        timeout_result = self._booking_timeout_result(deadline)
+        if timeout_result is not None:
+            return timeout_result
+        return self._booking_attempts_exhausted_result()
+
+    def _recover_booking_ready_session(self, page: Page, attempt: int) -> bool:
+        if not self._is_logged_in(page):
+            self.notifier.info("session lost during booking, relogin", {"attempt": attempt})
+            return self._ensure_ready_session(page)
+        return self._open_target_venue(page)
+
+    def _should_continue_booking(self, attempt: int, attempt_limit: int | None, deadline: datetime | None) -> bool:
+        if attempt_limit is not None and attempt >= attempt_limit:
+            return False
+        if deadline is None:
+            return True
+        return self._seconds_until_deadline(deadline) > 0
+
+    def _sleep_before_next_attempt(self, deadline: datetime | None) -> None:
+        interval = self._sleep_interval_seconds()
+        if deadline is None:
+            time.sleep(interval)
+            return
+
+        remaining = self._seconds_until_deadline(deadline)
+        if remaining <= 0:
+            return
+        time.sleep(min(interval, remaining))
+
+    def _seconds_until_deadline(self, deadline: datetime) -> float:
+        return max(0.0, (deadline - now_in_tz(self.config.runtime.timezone)).total_seconds())
+
+    def _booking_window_meta(self, deadline: datetime | None) -> dict[str, Any]:
+        if deadline is None:
+            return {}
+        return {"deadline": deadline.isoformat(), "seconds_remaining": int(self._seconds_until_deadline(deadline))}
+
+    def _booking_timeout_result(self, deadline: datetime | None) -> RunResult | None:
+        if deadline is None or self._seconds_until_deadline(deadline) > 0:
+            return None
+        timeout_minutes = self._until_success_timeout_minutes()
+        return RunResult(
+            mode=self.mode,
+            success=False,
+            message=f"run-until-success timeout after {timeout_minutes} minutes",
+            details={
+                "target_date": self._target_date_iso(),
+                "slot_priority": self.config.target.slot_priority,
+                "fallback_any_slot": self.config.target.fallback_any_slot,
+                "successful_slots": [],
+                "failed_slots": list(self.config.target.slot_priority),
+                "ui_hints_recent": self._recent_ui_hints[-10:],
+                "timeout_minutes": timeout_minutes,
+                "deadline": deadline.isoformat(),
+            },
+        )
+
+    def _booking_attempts_exhausted_result(self) -> RunResult:
         return RunResult(
             mode=self.mode,
             success=False,
@@ -841,6 +1088,17 @@ class GymBookingBot:
                 "ui_hints_recent": self._recent_ui_hints[-10:],
             },
         )
+
+    def _until_success_timeout_minutes(self) -> int:
+        if self.until_success_timeout_minutes_override is not None:
+            value = self.until_success_timeout_minutes_override
+            if not (1 <= value <= 1440):
+                raise ValueError("until_success timeout_minutes must be between 1 and 1440")
+            return value
+        return self.config.strategy.until_success_timeout_minutes
+
+    def _until_success_deadline(self) -> datetime:
+        return now_in_tz(self.config.runtime.timezone) + timedelta(minutes=self._until_success_timeout_minutes())
 
     def _slot_present_and_clickable(self, page: Page, slot: str) -> tuple[bool, bool]:
         grid_state = self._grid_slot_state(page, slot, click=False)
@@ -1628,7 +1886,7 @@ class GymBookingBot:
         return refs
 
     def _notify_terminal_result(self, result: RunResult) -> None:
-        if self.mode not in {"run", "scheduled-run"}:
+        if self.mode not in {"run", "scheduled-run", "run-until-success"}:
             return
 
         should_send = (
