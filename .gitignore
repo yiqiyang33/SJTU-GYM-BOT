@@ -3,5 +3,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 artifacts/
+.playwright_profiles/
 .vscode/
 config.yaml
+cron.log

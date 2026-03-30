@@ -25,6 +25,7 @@ Key fields:
 - `runtime.scheduler`: cron scheduler config (`enabled`, `daily_time`)
 - `notify.email`: global SMTP sender config (shared by all users)
 - `users[].notify.to_addrs`: per-user recipients
+- `users[].strategy.until_success_timeout_minutes`: timeout for `run-until-success`, default `120`
 - Recommended: keep config in `users[]` only (no duplicate top-level `auth/target/strategy`)
 - Backward compatible: if `users[]` is missing, top-level `auth/target/strategy` is treated as one implicit user (`id=default`)
 
@@ -42,8 +43,10 @@ python -m gym_bot login-test --config config.yaml
 python -m gym_bot dry-run --config config.yaml
 python -m gym_bot run --config config.yaml
 python -m gym_bot scheduled-run --config config.yaml
+python -m gym_bot run-until-success --config config.yaml --target-date 2026-03-31
 python -m gym_bot run --config config.yaml --user-id user_a
 python -m gym_bot scheduled-run --config config.yaml --user-id user_a
+python -m gym_bot run-until-success --config config.yaml --user-id user_a --target-date 2026-03-31 --timeout-minutes 120
 python -m gym_bot config-ui --config config.yaml --host 127.0.0.1 --port 8787
 ```
 
@@ -94,6 +97,7 @@ UI supports:
 - `dry-run`: login + locate venue/type/date/slot state, no order submission
 - `run`: start booking immediately
 - `scheduled-run`: prewarm + keepalive, start booking at trigger time
+- `run-until-success`: login once, then retry booking until success or timeout
 - `config-ui`: local web console
 
 ## 6) Artifacts

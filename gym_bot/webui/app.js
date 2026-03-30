@@ -157,6 +157,8 @@ function renderUserForm() {
   document.getElementById("keepaliveSec").value = user.strategy.keepalive_interval_sec ?? 30;
   document.getElementById("maxAttempts").value = user.strategy.max_attempts ?? 120;
   document.getElementById("intervalMs").value = user.strategy.interval_ms ?? 700;
+  document.getElementById("untilSuccessTimeoutMinutes").value =
+    user.strategy.until_success_timeout_minutes ?? 120;
 
   document.getElementById("toAddrs").value = (user.notify.to_addrs || []).join("\n");
   renderSlots();
@@ -213,6 +215,7 @@ function defaultUser(id) {
       max_attempts: 120,
       interval_ms: 700,
       jitter_ms: 200,
+      until_success_timeout_minutes: 120,
     },
     notify: {
       to_addrs: [],
@@ -276,6 +279,9 @@ function saveUserDraft() {
   user.strategy.keepalive_interval_sec = Number(document.getElementById("keepaliveSec").value || 30);
   user.strategy.max_attempts = Number(document.getElementById("maxAttempts").value || 120);
   user.strategy.interval_ms = Number(document.getElementById("intervalMs").value || 700);
+  user.strategy.until_success_timeout_minutes = Number(
+    document.getElementById("untilSuccessTimeoutMinutes").value || 120
+  );
   user.strategy.jitter_ms = Number(user.strategy.jitter_ms || 200);
 
   user.notify.to_addrs = parseAddrs(document.getElementById("toAddrs").value);
@@ -308,6 +314,13 @@ function validateBeforeSave() {
 
     if (user.enabled && !(user.target.slot_priority || []).length) {
       return `启用账号 ${user.id} 至少选择一个时段`;
+    }
+    if (
+      !Number.isFinite(user.strategy.until_success_timeout_minutes) ||
+      user.strategy.until_success_timeout_minutes < 1 ||
+      user.strategy.until_success_timeout_minutes > 1440
+    ) {
+      return `账号 ${user.id} 的 until_success_timeout_minutes 必须在 1 到 1440 之间`;
     }
   }
 

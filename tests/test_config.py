@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from gym_bot.config import (
     AppConfig,
     RuntimeSchedulerConfig,
+    StrategyConfig,
     build_runtime_config_for_user,
     effective_users,
     load_config,
@@ -25,11 +26,22 @@ def test_runtime_scheduler_rejects_invalid_time() -> None:
         RuntimeSchedulerConfig(enabled=True, daily_time="24:00")
 
 
+def test_strategy_until_success_timeout_defaults_to_120() -> None:
+    cfg = StrategyConfig()
+    assert cfg.until_success_timeout_minutes == 120
+
+
+def test_strategy_until_success_timeout_rejects_invalid_values() -> None:
+    with pytest.raises(ValidationError):
+        StrategyConfig(until_success_timeout_minutes=0)
+
+
 def test_load_config_backfills_top_level_from_first_user(sample_config_file: Path) -> None:
     cfg = load_config(sample_config_file)
     assert cfg.auth.username == "alice"
     assert cfg.target.venue_name == "学生中心"
     assert cfg.strategy.trigger_time == "12:00:00"
+    assert cfg.strategy.until_success_timeout_minutes == 120
     assert cfg.runtime.scheduler.daily_time == "11:55"
 
 

@@ -34,15 +34,18 @@ def test_get_and_post_config_scheduler_fields(sample_config_file: Path) -> None:
     assert get_resp.status_code == 200
     data = get_resp.json()
     assert data["runtime"]["scheduler"]["daily_time"] == "11:55"
+    assert data["users"][0]["strategy"]["until_success_timeout_minutes"] == 120
 
     payload = data
     payload["runtime"]["scheduler"]["enabled"] = False
     payload["runtime"]["scheduler"]["daily_time"] = "12:01"
+    payload["users"][0]["strategy"]["until_success_timeout_minutes"] = 90
     post_resp = client.post("/api/config", json=payload)
     assert post_resp.status_code == 200
     saved = yaml.safe_load(sample_config_file.read_text(encoding="utf-8"))
     assert saved["runtime"]["scheduler"]["enabled"] is False
     assert saved["runtime"]["scheduler"]["daily_time"] == "12:01"
+    assert saved["users"][0]["strategy"]["until_success_timeout_minutes"] == 90
 
 
 def test_index_and_static_assets(sample_config_file: Path) -> None:

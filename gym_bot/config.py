@@ -64,6 +64,7 @@ class StrategyConfig(BaseModel):
     max_attempts: int = Field(default=120, ge=1, le=5000)
     interval_ms: int = Field(default=700, ge=50, le=30000)
     jitter_ms: int = Field(default=200, ge=0, le=30000)
+    until_success_timeout_minutes: int = Field(default=120, ge=1, le=1440)
 
 
 class RuntimeSchedulerConfig(BaseModel):

@@ -56,6 +56,7 @@ users:
       max_attempts: 120
       interval_ms: 700
       jitter_ms: 200
+      until_success_timeout_minutes: 120
     notify:
       to_addrs:
         - receiver_a@example.com
@@ -86,6 +87,7 @@ users:
       max_attempts: 120
       interval_ms: 700
       jitter_ms: 200
+      until_success_timeout_minutes: 120
     notify:
       to_addrs:
         - receiver_b@example.com

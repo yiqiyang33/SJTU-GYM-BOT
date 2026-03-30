@@ -66,24 +66,66 @@ class Notifier:
         msg["To"] = ", ".join(to_addrs)
         msg.set_content(body)
 
-        try:
-            if use_tls:
+        attempts = self._email_delivery_attempts(smtp_port=smtp_port, use_tls=use_tls)
+        errors: list[str] = []
+
+        for transport, port in attempts:
+            try:
+                self._deliver_email(
+                    msg=msg,
+                    smtp_host=smtp_host,
+                    smtp_port=port,
+                    smtp_user=smtp_user,
+                    smtp_password=smtp_password,
+                    transport=transport,
+                )
+                logger.info("email notify sent | transport={} | port={}", transport, port)
+                return True
+            except Exception as exc:
+                errors.append(f"{transport}@{port}: {exc}")
+                logger.warning("email notify attempt failed | transport={} | port={} | error={}", transport, port, repr(exc))
+
+        last_error = errors[-1] if errors else "unknown error"
+        logger.warning("email notify failed after {} attempts | {}", len(attempts), last_error)
+        return False
+
+    def _email_delivery_attempts(self, smtp_port: int, use_tls: bool) -> list[tuple[str, int]]:
+        if not use_tls:
+            return [("plain", smtp_port)]
+
+        fallback_port = 587 if smtp_port == 465 else smtp_port
+        attempts = [("ssl", smtp_port)]
+        fallback = ("starttls", fallback_port)
+        if fallback not in attempts:
+            attempts.append(fallback)
+        return attempts
+
+    def _deliver_email(
+        self,
+        msg: EmailMessage,
+        smtp_host: str,
+        smtp_port: int,
+        smtp_user: str,
+        smtp_password: str,
+        transport: str,
+    ) -> None:
+        if transport == "ssl":
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, context=context, timeout=10) as server:
+                if smtp_user:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
+            return
+
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            server.ehlo()
+            if transport == "starttls":
                 context = ssl.create_default_context()
-                with smtplib.SMTP_SSL(smtp_host, smtp_port, context=context, timeout=10) as server:
-                    if smtp_user:
-                        server.login(smtp_user, smtp_password)
-                    server.send_message(msg)
-            else:
-                with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                    server.ehlo()
-                    if smtp_user:
-                        server.login(smtp_user, smtp_password)
-                    server.send_message(msg)
-            logger.info("email notify sent")
-            return True
-        except Exception as exc:
-            logger.warning(f"email notify failed: {exc}")
-            return False
+                server.starttls(context=context)
+                server.ehlo()
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
 
     def _send_webhook(self, payload: dict[str, Any]) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")

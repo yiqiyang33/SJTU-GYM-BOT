@@ -70,6 +70,7 @@ def build_sample_config() -> dict[str, Any]:
                     "max_attempts": 3,
                     "interval_ms": 700,
                     "jitter_ms": 200,
+                    "until_success_timeout_minutes": 120,
                 },
                 "notify": {
                     "to_addrs": ["alice@example.com"],
